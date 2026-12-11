@@ -1,11 +1,10 @@
 import 'dart:convert';
 import 'dart:math';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:http/http.dart' as http;
+import 'package:latlong2/latlong.dart';
 import '../../core/constants/app_constants.dart';
-import '../models/profile_model.dart';
 import '../models/map_models.dart';
 
 class MapsService {
@@ -13,7 +12,31 @@ class MapsService {
   factory MapsService() => _instance;
   MapsService._internal();
 
+  static const Map<String, String> _osmHeaders = {
+    'User-Agent': 'SathChaloApp/1.0 (hackathon-carpool)',
+    'Accept': 'application/json',
+  };
+
+  /// Round coordinates to 3 decimals (~110m) before sending to third-party APIs.
+  double _round3(double value) => double.parse(value.toStringAsFixed(3));
+
   // ─── Location Permission & Current Position ──────────────────────────────
+  Future<bool> isLocationServiceEnabled() async {
+    try {
+      return await Geolocator.isLocationServiceEnabled();
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<LocationPermission> checkPermission() async {
+    try {
+      return await Geolocator.checkPermission();
+    } catch (_) {
+      return LocationPermission.denied;
+    }
+  }
+
   Future<bool> requestLocationPermission() async {
     LocationPermission permission = await Geolocator.checkPermission();
     if (permission == LocationPermission.denied) {
@@ -23,15 +46,44 @@ class MapsService {
         permission == LocationPermission.always;
   }
 
-  Future<Position?> getCurrentPosition() async {
+  Future<Position?> getLastKnownPosition() async {
     try {
       final hasPermission = await requestLocationPermission();
       if (!hasPermission) return null;
+      return await Geolocator.getLastKnownPosition();
+    } catch (_) {
+      return null;
+    }
+  }
 
-      return await Geolocator.getCurrentPosition(
-        desiredAccuracy: LocationAccuracy.high,
-        timeLimit: const Duration(seconds: 10),
-      );
+  Future<Position?> getCurrentPosition() async {
+    try {
+      final serviceEnabled = await isLocationServiceEnabled();
+      if (!serviceEnabled) return null;
+
+      final hasPermission = await requestLocationPermission();
+      if (!hasPermission) return null;
+
+      try {
+        return await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.best,
+            timeLimit: Duration(seconds: 8),
+          ),
+        );
+      } catch (_) {
+        // Fallback: medium accuracy or cached last known GPS fix (common indoors)
+        try {
+          return await Geolocator.getCurrentPosition(
+            locationSettings: const LocationSettings(
+              accuracy: LocationAccuracy.medium,
+              timeLimit: Duration(seconds: 4),
+            ),
+          );
+        } catch (_) {
+          return await Geolocator.getLastKnownPosition();
+        }
+      }
     } catch (_) {
       return null;
     }
@@ -41,199 +93,538 @@ class MapsService {
     return Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.high,
-        distanceFilter: 10, // meters
+        distanceFilter: 8, // meters
       ),
     );
   }
 
-  // ─── Reverse Geocoding (auto-fill pickup) ─────────────────────────────────
+  static final RegExp _plusCodePattern = RegExp(
+    r'^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,4}$',
+    caseSensitive: false,
+  );
+
+  /// Formats Google Geocoding results to match Google Maps' clean street/place label
+  /// (prefers specific street/premise/POI entries and strips Plus Codes / "India").
+  static String formatGoogleGeocodeResults(List<dynamic> results) {
+    if (results.isEmpty) return '';
+    Map<String, dynamic>? chosen;
+    for (final item in results) {
+      if (item is! Map<String, dynamic>) continue;
+      final types =
+          (item['types'] as List?)?.map((e) => e.toString()).toSet() ?? {};
+      final isOnlyPlusCode =
+          types.contains('plus_code') && types.length == 1;
+      if (!isOnlyPlusCode) {
+        chosen = item;
+        break;
+      }
+    }
+    chosen ??= results.first as Map<String, dynamic>;
+
+    final formatted = chosen['formatted_address']?.toString() ?? '';
+    final parts = formatted
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) =>
+            e.isNotEmpty &&
+            e.toLowerCase() != 'india' &&
+            !_plusCodePattern.hasMatch(e))
+        .toList();
+    if (parts.isNotEmpty) {
+      return parts.take(3).join(', ');
+    }
+    return '';
+  }
+
+  // ─── Reverse Geocoding (Google Places Nearby + Geocoding -> Nominatim) ──
   Future<String> reverseGeocode(double lat, double lng) async {
+    final googleKey = AppConstants.googleMapsApiKey;
+    if (googleKey.isNotEmpty) {
+      final results = await Future.wait<String?>([
+        _googleNearbyPlaceLabel(lat, lng, googleKey),
+        _googleGeocodeLabel(lat, lng, googleKey),
+      ]);
+      final nearby = results[0];
+      final geocode = results[1];
+      if (nearby != null && nearby.isNotEmpty) {
+        return nearby;
+      }
+      if (geocode != null && geocode.isNotEmpty) {
+        return geocode;
+      }
+    }
+
+    final rLat = _round3(lat);
+    final rLng = _round3(lng);
     try {
       final url = Uri.parse(
-        '${AppConstants.geocodeBaseUrl}'
-        '?latlng=$lat,$lng'
-        '&key=${AppConstants.googleMapsApiKey}',
+        '${AppConstants.nominatimReverseUrl}'
+        '?lat=$rLat&lon=$rLng&format=jsonv2&addressdetails=1&accept-language=en',
       );
-      final response = await http.get(url);
+      final response = await http
+          .get(url, headers: _osmHeaders)
+          .timeout(const Duration(seconds: 6));
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
-        final results = json['results'] as List?;
-        if (results != null && results.isNotEmpty) {
-          // Prefer short formatted address (locality level)
-          for (final result in results) {
-            final types = (result['types'] as List).cast<String>();
-            if (types.contains('sublocality') ||
-                types.contains('neighborhood') ||
-                types.contains('locality')) {
-              return result['formatted_address'] as String;
+        final address = json['address'] as Map<String, dynamic>?;
+        if (address != null) {
+          final parts = <String>[];
+          for (final key in [
+            'amenity',
+            'building',
+            'road',
+            'neighbourhood',
+            'suburb',
+            'city_district',
+            'city',
+            'town',
+            'village',
+            'state_district',
+          ]) {
+            final val = address[key]?.toString().trim();
+            if (val != null && val.isNotEmpty && !parts.contains(val)) {
+              parts.add(val);
             }
           }
-          return results.first['formatted_address'] as String;
+          if (parts.isNotEmpty) {
+            return parts.take(3).join(', ');
+          }
+        }
+        final display = json['display_name']?.toString();
+        if (display != null && display.isNotEmpty) {
+          return display.split(',').take(3).map((e) => e.trim()).join(', ');
         }
       }
     } catch (_) {}
+
+    // Photon reverse fallback
+    try {
+      final url = Uri.parse(
+        '${AppConstants.photonReverseUrl}?lat=$rLat&lon=$rLng&lang=en',
+      );
+      final response = await http
+          .get(url, headers: _osmHeaders)
+          .timeout(const Duration(seconds: 6));
+      if (response.statusCode == 200) {
+        final json = jsonDecode(response.body) as Map<String, dynamic>;
+        final features = json['features'] as List?;
+        if (features != null && features.isNotEmpty) {
+          final suggestion = PlaceSuggestion.fromPhotonFeature(
+            features.first as Map<String, dynamic>,
+          );
+          if (suggestion.fullText.isNotEmpty) {
+            return suggestion.fullText;
+          }
+        }
+      }
+    } catch (_) {}
+
     return '${lat.toStringAsFixed(4)}, ${lng.toStringAsFixed(4)}';
   }
 
-  // ─── Places Autocomplete ──────────────────────────────────────────────────
+  // ─── Address Search / Autocomplete (Google Places New -> Photon/Nominatim) ──
   Future<List<PlaceSuggestion>> getPlaceSuggestions({
     required String input,
     LatLng? biasLocation,
     String components = 'country:in',
   }) async {
-    if (input.trim().length < 2) return [];
-    try {
-      String url =
-          '${AppConstants.placesBaseUrl}'
-          '?input=${Uri.encodeComponent(input)}'
-          '&key=${AppConstants.googleMapsApiKey}'
-          '&components=$components'
-          '&language=en';
+    final trimmed = input.trim();
+    if (trimmed.length < 2) return [];
 
-      if (biasLocation != null) {
-        url +=
-            '&location=${biasLocation.latitude},${biasLocation.longitude}&radius=50000';
-      }
+    final googleKey = AppConstants.googleMapsApiKey;
+    if (googleKey.isNotEmpty) {
+      try {
+        final body = <String, dynamic>{
+          'input': trimmed,
+          'languageCode': 'en',
+          if (components.contains('in')) 'includedRegionCodes': ['in'],
+          'locationBias': {
+            'circle': {
+              'center': {
+                'latitude': _round3(
+                    biasLocation?.latitude ?? AppConstants.defaultLat),
+                'longitude': _round3(
+                    biasLocation?.longitude ?? AppConstants.defaultLng),
+              },
+              'radius': 30000.0,
+            },
+          },
+        };
+        final uri =
+            Uri.parse('https://places.googleapis.com/v1/places:autocomplete');
+        final response = await http
+            .post(
+              uri,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': googleKey,
+              },
+              body: jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 6));
 
-      final response = await http.get(Uri.parse(url));
-      if (response.statusCode == 200) {
-        final json = jsonDecode(response.body) as Map<String, dynamic>;
-        final predictions = json['predictions'] as List? ?? [];
-        return predictions
-            .map((p) => PlaceSuggestion.fromJson(p as Map<String, dynamic>))
-            .toList();
-      }
-    } catch (_) {}
-    return [];
-  }
+        if (response.statusCode == 200) {
+          final json = jsonDecode(response.body) as Map<String, dynamic>;
+          final list = json['suggestions'] as List? ?? [];
+          final gResults = list
+              .where((item) =>
+                  item is Map<String, dynamic> &&
+                  item['placePrediction'] != null)
+              .map((item) => PlaceSuggestion.fromGooglePrediction(
+                  item as Map<String, dynamic>))
+              .where((s) => s.mainText.isNotEmpty)
+              .toList();
+          if (gResults.isNotEmpty) return gResults;
+        }
+      } catch (_) {}
+    }
 
-  // ─── Place Details (lat/lng from placeId) ─────────────────────────────────
-  Future<LatLng?> getPlaceLatLng(String placeId) async {
-    try {
-      final url = Uri.parse(
-        'https://maps.googleapis.com/maps/api/place/details/json'
-        '?place_id=$placeId'
-        '&fields=geometry'
-        '&key=${AppConstants.googleMapsApiKey}',
-      );
-      final response = await http.get(url);
-      if (response.statusCode == 200) {
-        final json = jsonDecode(response.body) as Map<String, dynamic>;
-        final result = json['result'] as Map<String, dynamic>?;
-        final location =
-            (result?['geometry'] as Map<String, dynamic>?)?['location']
-                as Map<String, dynamic>?;
-        if (location != null) {
-          return LatLng(
-            (location['lat'] as num).toDouble(),
-            (location['lng'] as num).toDouble(),
-          );
+    // Fallback: Photon API (fast OSM typeahead with coordinates included)
+    final merged = <PlaceSuggestion>[];
+    final seenNames = <String>{};
+
+    void addUnique(List<PlaceSuggestion> items) {
+      for (final s in items) {
+        final key = '${s.mainText.toLowerCase()}|${s.secondaryText.toLowerCase()}';
+        if (seenNames.add(key)) {
+          merged.add(s);
         }
       }
+    }
+
+    try {
+      final queryParams = <String, String>{
+        'q': trimmed,
+        'limit': '8',
+        'lang': 'en',
+        if (biasLocation != null) ...{
+          'lat': _round3(biasLocation.latitude).toString(),
+          'lon': _round3(biasLocation.longitude).toString(),
+        } else ...{
+          'lat': _round3(AppConstants.defaultLat).toString(),
+          'lon': _round3(AppConstants.defaultLng).toString(),
+        },
+      };
+      final uri =
+          Uri.parse(AppConstants.photonBaseUrl).replace(queryParameters: queryParams);
+      final response = await http
+          .get(uri, headers: _osmHeaders)
+          .timeout(const Duration(seconds: 5));
+
+      if (response.statusCode == 200) {
+        final json = jsonDecode(response.body) as Map<String, dynamic>;
+        final features = json['features'] as List? ?? [];
+        final results = features
+            .map((f) =>
+                PlaceSuggestion.fromPhotonFeature(f as Map<String, dynamic>))
+            .where((s) => s.location != null && s.mainText.isNotEmpty)
+            .toList();
+        addUnique(results);
+      }
     } catch (_) {}
+
+    // 2. Nominatim Search fallback (handles Indian landmarks/markets well)
+    if (merged.length < 3) {
+      try {
+        final queryParams = <String, String>{
+          'q': trimmed,
+          'format': 'jsonv2',
+          'addressdetails': '1',
+          'limit': '6',
+          'accept-language': 'en',
+          if (components.contains('in')) 'countrycodes': 'in',
+        };
+        final uri = Uri.parse(AppConstants.nominatimSearchUrl)
+            .replace(queryParameters: queryParams);
+        final response = await http
+            .get(uri, headers: _osmHeaders)
+            .timeout(const Duration(seconds: 5));
+
+        if (response.statusCode == 200) {
+          final list = jsonDecode(response.body) as List? ?? [];
+          final nomResults = list
+              .map((e) => PlaceSuggestion.fromNominatim(e as Map<String, dynamic>))
+              .where((s) => s.location != null && s.mainText.isNotEmpty)
+              .toList();
+          addUnique(nomResults);
+        }
+      } catch (_) {}
+    }
+
+    return merged;
+  }
+
+  // ─── Place Details / Geocode (Google Places New & Geocoding -> OSM) ───────
+  Future<LatLng?> getPlaceLatLng(
+    String queryOrId, {
+    PlaceSuggestion? suggestion,
+  }) async {
+    if (suggestion?.location != null) {
+      return suggestion!.location;
+    }
+
+    final googleKey = AppConstants.googleMapsApiKey;
+    final rawId = suggestion?.placeId ?? queryOrId;
+    if (googleKey.isNotEmpty && rawId.startsWith('gplace:')) {
+      final placeId = rawId.substring('gplace:'.length).replaceFirst('places/', '');
+      try {
+        final uri = Uri.parse('https://places.googleapis.com/v1/places/$placeId');
+        final response = await http.get(
+          uri,
+          headers: {
+            'X-Goog-Api-Key': googleKey,
+            'X-Goog-FieldMask': 'location,displayName,formattedAddress',
+          },
+        ).timeout(const Duration(seconds: 6));
+
+        if (response.statusCode == 200) {
+          final json = jsonDecode(response.body) as Map<String, dynamic>;
+          final loc = json['location'] as Map<String, dynamic>?;
+          final lat = (loc?['latitude'] as num?)?.toDouble();
+          final lng = (loc?['longitude'] as num?)?.toDouble();
+          if (lat != null && lng != null) {
+            return LatLng(lat, lng);
+          }
+        }
+      } catch (_) {}
+    }
+
+    final query = suggestion?.fullText ?? queryOrId;
+    if (query.trim().isEmpty) return null;
+
+    if (googleKey.isNotEmpty) {
+      try {
+        final uri = Uri.parse(
+          'https://maps.googleapis.com/maps/api/geocode/json'
+          '?address=${Uri.encodeQueryComponent(query)}&region=in&key=$googleKey',
+        );
+        final response = await http
+            .get(uri)
+            .timeout(const Duration(seconds: 6));
+        if (response.statusCode == 200) {
+          final json = jsonDecode(response.body) as Map<String, dynamic>;
+          final results = json['results'] as List?;
+          if (json['status'] == 'OK' &&
+              results != null &&
+              results.isNotEmpty) {
+            final loc = (results.first as Map<String, dynamic>)['geometry']
+                ?['location'] as Map<String, dynamic>?;
+            final lat = (loc?['lat'] as num?)?.toDouble();
+            final lng = (loc?['lng'] as num?)?.toDouble();
+            if (lat != null && lng != null) {
+              return LatLng(lat, lng);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final results = await getPlaceSuggestions(input: query);
+    if (results.isNotEmpty && results.first.location != null) {
+      return results.first.location;
+    }
     return null;
   }
 
-  // ─── Directions API (route options) ───────────────────────────────────────
+  // ─── Routing API (Google Routes v2 -> OSRM -> Direct fallback) ────────────
   Future<List<RouteOption>> getRouteOptions({
     required LatLng origin,
     required LatLng destination,
     int alternatives = 3,
   }) async {
+    final oLat = _round3(origin.latitude);
+    final oLng = _round3(origin.longitude);
+    final dLat = _round3(destination.latitude);
+    final dLng = _round3(destination.longitude);
+
+    final googleKey = AppConstants.googleMapsApiKey;
+    if (googleKey.isNotEmpty) {
+      try {
+        final uri = Uri.parse(
+            'https://routes.googleapis.com/directions/v2:computeRoutes');
+        final body = {
+          'origin': {
+            'location': {
+              'latLng': {
+                'latitude': origin.latitude,
+                'longitude': origin.longitude,
+              },
+            },
+          },
+          'destination': {
+            'location': {
+              'latLng': {
+                'latitude': destination.latitude,
+                'longitude': destination.longitude,
+              },
+            },
+          },
+          'travelMode': 'DRIVE',
+          'computeAlternativeRoutes': alternatives > 1,
+          'languageCode': 'en-US',
+          'units': 'METRIC',
+        };
+        final response = await http
+            .post(
+              uri,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': googleKey,
+                'X-Goog-FieldMask':
+                    'routes.distanceMeters,routes.duration,routes.description,routes.polyline.encodedPolyline',
+              },
+              body: jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 8));
+
+        if (response.statusCode == 200) {
+          final json = jsonDecode(response.body) as Map<String, dynamic>;
+          final routes = json['routes'] as List? ?? [];
+          final parsed = routes
+              .take(alternatives)
+              .toList()
+              .asMap()
+              .entries
+              .map((e) => RouteOption.fromGoogleRoute(
+                  e.value as Map<String, dynamic>, e.key))
+              .where((r) => r.polylinePoints.length >= 2)
+              .toList();
+          if (parsed.isNotEmpty) return parsed;
+        }
+      } catch (_) {}
+    }
+
     try {
       final url = Uri.parse(
-        '${AppConstants.directionsBaseUrl}'
-        '?origin=${origin.latitude},${origin.longitude}'
-        '&destination=${destination.latitude},${destination.longitude}'
-        '&alternatives=${alternatives > 1}'
-        '&key=${AppConstants.googleMapsApiKey}'
-        '&mode=driving'
-        '&region=in',
+        '${AppConstants.osrmBaseUrl}/'
+        '$oLng,$oLat;$dLng,$dLat'
+        '?alternatives=${alternatives > 1 ? 'true' : 'false'}'
+        '&overview=full'
+        '&geometries=polyline',
       );
-      final response = await http.get(url);
+      final response = await http
+          .get(url, headers: _osmHeaders)
+          .timeout(const Duration(seconds: 8));
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         final routes = json['routes'] as List? ?? [];
-        return routes
-            .take(3)
-            .toList() // Convert to list to use asMap
-            .asMap()
-            .entries
-            .map((e) => RouteOption.fromDirectionsLeg(
-                e.value as Map<String, dynamic>, e.key))
-            .toList();
+        if (routes.isNotEmpty) {
+          return routes
+              .take(alternatives)
+              .toList()
+              .asMap()
+              .entries
+              .map((e) => RouteOption.fromOsrmRoute(
+                  e.value as Map<String, dynamic>, e.key))
+              .toList();
+        }
       }
     } catch (_) {}
-    return [];
+
+    // Straight-line fallback so route selection never gets stuck
+    return [RouteOption.directFallback(origin: origin, destination: destination)];
   }
 
-  // ─── Distance Matrix API (ETA) ─────────────────────────────────────────
+  // ─── ETA / Distance Estimate (Google Routes v2 -> OSRM -> Haversine) ─────
   Future<Map<String, String>> getEstimatedPickupTime({
     required LatLng driverLocation,
     required LatLng passengerPickup,
   }) async {
+    final dLat = _round3(driverLocation.latitude);
+    final dLng = _round3(driverLocation.longitude);
+    final pLat = _round3(passengerPickup.latitude);
+    final pLng = _round3(passengerPickup.longitude);
+
+    final googleKey = AppConstants.googleMapsApiKey;
+    if (googleKey.isNotEmpty) {
+      try {
+        final uri = Uri.parse(
+            'https://routes.googleapis.com/directions/v2:computeRoutes');
+        final response = await http
+            .post(
+              uri,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': googleKey,
+                'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration',
+              },
+              body: jsonEncode({
+                'origin': {
+                  'location': {
+                    'latLng': {'latitude': dLat, 'longitude': dLng},
+                  },
+                },
+                'destination': {
+                  'location': {
+                    'latLng': {'latitude': pLat, 'longitude': pLng},
+                  },
+                },
+                'travelMode': 'DRIVE',
+                'computeAlternativeRoutes': false,
+              }),
+            )
+            .timeout(const Duration(seconds: 6));
+
+        if (response.statusCode == 200) {
+          final json = jsonDecode(response.body) as Map<String, dynamic>;
+          final routes = json['routes'] as List?;
+          if (routes != null && routes.isNotEmpty) {
+            final r = routes.first as Map<String, dynamic>;
+            final distMeters = (r['distanceMeters'] as num?)?.round() ?? 0;
+            final durRaw = r['duration']?.toString() ?? '0s';
+            final durSeconds =
+                double.tryParse(durRaw.replaceAll('s', ''))?.round() ?? 0;
+            return {
+              'duration': RouteOption.formatDuration(durSeconds),
+              'distance': RouteOption.formatDistance(distMeters),
+              'durationValue': durSeconds.toString(),
+              'distanceValue': distMeters.toString(),
+            };
+          }
+        }
+      } catch (_) {}
+    }
+
     try {
       final url = Uri.parse(
-        'https://maps.googleapis.com/maps/api/distancematrix/json'
-        '?origins=${driverLocation.latitude},${driverLocation.longitude}'
-        '&destinations=${passengerPickup.latitude},${passengerPickup.longitude}'
-        '&mode=driving'
-        '&key=${AppConstants.googleMapsApiKey}',
+        '${AppConstants.osrmBaseUrl}/'
+        '$dLng,$dLat;$pLng,$pLat'
+        '?overview=false',
       );
-      final response = await http.get(url);
+      final response = await http
+          .get(url, headers: _osmHeaders)
+          .timeout(const Duration(seconds: 6));
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
-        final rows = json['rows'] as List?;
-        if (rows != null && rows.isNotEmpty) {
-          final elements = rows[0]['elements'] as List?;
-          if (elements != null && elements.isNotEmpty) {
-            final element = elements[0] as Map<String, dynamic>;
-            if (element['status'] == 'OK') {
-              return {
-                'duration': element['duration']['text'] as String,
-                'distance': element['distance']['text'] as String,
-                'durationValue': element['duration']['value'].toString(),
-                'distanceValue': element['distance']['value'].toString(),
-              };
-            }
-          }
+        final routes = json['routes'] as List?;
+        if (routes != null && routes.isNotEmpty) {
+          final r = routes.first as Map<String, dynamic>;
+          final distMeters = (r['distance'] as num?)?.round() ?? 0;
+          final durSeconds = (r['duration'] as num?)?.round() ?? 0;
+          return {
+            'duration': RouteOption.formatDuration(durSeconds),
+            'distance': RouteOption.formatDistance(distMeters),
+            'durationValue': durSeconds.toString(),
+            'distanceValue': distMeters.toString(),
+          };
         }
       }
     } catch (_) {}
-    return {'duration': '—', 'distance': '—'};
+
+    // Haversine fallback (~30 km/h city speed)
+    final distMeters = calculateDistance(driverLocation, passengerPickup).round();
+    final durSeconds = ((distMeters / 1000) / 30 * 3600).round().clamp(60, 86400);
+    return {
+      'duration': RouteOption.formatDuration(durSeconds),
+      'distance': RouteOption.formatDistance(distMeters),
+      'durationValue': durSeconds.toString(),
+      'distanceValue': distMeters.toString(),
+    };
   }
 
   // ─── Decode Polyline ──────────────────────────────────────────────────────
   List<LatLng> decodePolyline(String encoded) {
-    final List<LatLng> points = [];
-    int index = 0;
-    final int len = encoded.length;
-    int lat = 0;
-    int lng = 0;
-
-    while (index < len) {
-      int b, shift = 0, result = 0;
-      do {
-        b = encoded.codeUnitAt(index++) - 63;
-        result |= (b & 0x1f) << shift;
-        shift += 5;
-      } while (b >= 0x20);
-      final int dlat = ((result & 1) != 0 ? ~(result >> 1) : (result >> 1));
-      lat += dlat;
-
-      shift = 0;
-      result = 0;
-      do {
-        b = encoded.codeUnitAt(index++) - 63;
-        result |= (b & 0x1f) << shift;
-        shift += 5;
-      } while (b >= 0x20);
-      final int dlng = ((result & 1) != 0 ? ~(result >> 1) : (result >> 1));
-      lng += dlng;
-
-      points.add(LatLng(lat / 1E5, lng / 1E5));
-    }
-    return points;
+    return RouteOption.decodePolyline(encoded);
   }
 
   // ─── Distance Calculation ─────────────────────────────────────────────────
@@ -250,27 +641,72 @@ class MapsService {
     return calculateDistance(point, center) <= radiusMeters;
   }
 
-  // ─── 400m Corridor Check (client-side) ────────────────────────────────────
-  /// Checks if a given point is within [radiusMeters] of ANY segment
-  /// of the decoded polyline. This mirrors the PostGIS buffer logic on client.
-  bool isPointNearPolyline({
+  // ─── 1.5 km Corridor + Same-Direction Check ──────────────────────────────
+  int? nearestSegmentIndex({
     required LatLng point,
     required List<LatLng> polylinePoints,
     double radiusMeters = AppConstants.matchRadiusMeters,
   }) {
+    int? bestIdx;
+    double bestDist = double.infinity;
     for (int i = 0; i < polylinePoints.length - 1; i++) {
       final dist = _distanceToSegment(
         point,
         polylinePoints[i],
         polylinePoints[i + 1],
       );
-      if (dist <= radiusMeters) return true;
+      if (dist <= radiusMeters && dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  bool isPointNearPolyline({
+    required LatLng point,
+    required List<LatLng> polylinePoints,
+    double radiusMeters = AppConstants.matchRadiusMeters,
+  }) {
+    return nearestSegmentIndex(
+          point: point,
+          polylinePoints: polylinePoints,
+          radiusMeters: radiusMeters,
+        ) !=
+        null;
+  }
+
+  /// Checks that both pickup and dropoff are within [radiusMeters] AND
+  /// pickup occurs before (or at the same segment as) dropoff along the route.
+  bool isDirectionCompatible({
+    required LatLng pickup,
+    required LatLng dropoff,
+    required List<LatLng> polylinePoints,
+    double radiusMeters = AppConstants.matchRadiusMeters,
+  }) {
+    if (polylinePoints.length < 2) return false;
+    final pickupIdx = nearestSegmentIndex(
+      point: pickup,
+      polylinePoints: polylinePoints,
+      radiusMeters: radiusMeters,
+    );
+    final dropoffIdx = nearestSegmentIndex(
+      point: dropoff,
+      polylinePoints: polylinePoints,
+      radiusMeters: radiusMeters,
+    );
+    if (pickupIdx == null || dropoffIdx == null) return false;
+    if (pickupIdx < dropoffIdx) return true;
+    if (pickupIdx == dropoffIdx) {
+      // On single-segment fallback routes, compare distance from segment start
+      final segStart = polylinePoints[pickupIdx];
+      return calculateDistance(segStart, pickup) <
+          calculateDistance(segStart, dropoff);
     }
     return false;
   }
 
   double _distanceToSegment(LatLng p, LatLng a, LatLng b) {
-    // Convert to approximate planar coordinates (valid for small distances)
     final double lat1 = a.latitude * pi / 180;
     final double lat2 = b.latitude * pi / 180;
     final double latP = p.latitude * pi / 180;
@@ -300,47 +736,90 @@ class MapsService {
         p.latitude, p.longitude, closestLat, closestLng);
   }
 
-  // ─── Map Bounds ───────────────────────────────────────────────────────────
-  LatLngBounds boundsFromLatLngList(List<LatLng> points) {
-    double south = points.first.latitude;
-    double north = points.first.latitude;
-    double west = points.first.longitude;
-    double east = points.first.longitude;
-
-    for (final p in points) {
-      if (p.latitude < south) south = p.latitude;
-      if (p.latitude > north) north = p.latitude;
-      if (p.longitude < west) west = p.longitude;
-      if (p.longitude > east) east = p.longitude;
-    }
-
-    return LatLngBounds(
-      southwest: LatLng(south - 0.005, west - 0.005),
-      northeast: LatLng(north + 0.005, east + 0.005),
-    );
+  Future<String?> _googleGeocodeLabel(
+      double lat, double lng, String googleKey) async {
+    try {
+      final exactLat = lat.toStringAsFixed(6);
+      final exactLng = lng.toStringAsFixed(6);
+      final url = Uri.parse(
+        'https://maps.googleapis.com/maps/api/geocode/json'
+        '?latlng=$exactLat,$exactLng&language=en&key=$googleKey',
+      );
+      final response = await http.get(url).timeout(const Duration(seconds: 6));
+      if (response.statusCode == 200) {
+        final json = jsonDecode(response.body) as Map<String, dynamic>;
+        if (json['status'] != 'OK') {
+          debugPrint('Google Geocoding status: ${json['status']}');
+          return null;
+        }
+        final results = json['results'] as List?;
+        if (results != null && results.isNotEmpty) {
+          final clean = formatGoogleGeocodeResults(results);
+          return clean.isNotEmpty ? clean : null;
+        }
+      } else {
+        debugPrint('Google Geocoding HTTP ${response.statusCode}');
+      }
+    } catch (_) {}
+    return null;
   }
 
-  // ─── Custom Map Style (dark/light) ───────────────────────────────────────
-  static const String uberMapStyle = '''[
-    {"elementType":"geometry","stylers":[{"color":"#f5f5f5"}]},
-    {"elementType":"labels.icon","stylers":[{"visibility":"off"}]},
-    {"elementType":"labels.text.fill","stylers":[{"color":"#616161"}]},
-    {"elementType":"labels.text.stroke","stylers":[{"color":"#f5f5f5"}]},
-    {"featureType":"administrative.land_parcel","elementType":"labels.text.fill","stylers":[{"color":"#bdbdbd"}]},
-    {"featureType":"poi","elementType":"geometry","stylers":[{"color":"#eeeeee"}]},
-    {"featureType":"poi","elementType":"labels.text.fill","stylers":[{"color":"#757575"}]},
-    {"featureType":"poi.park","elementType":"geometry","stylers":[{"color":"#e5e5e5"}]},
-    {"featureType":"poi.park","elementType":"labels.text.fill","stylers":[{"color":"#9e9e9e"}]},
-    {"featureType":"road","elementType":"geometry","stylers":[{"color":"#ffffff"}]},
-    {"featureType":"road.arterial","elementType":"labels.text.fill","stylers":[{"color":"#757575"}]},
-    {"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#dadada"}]},
-    {"featureType":"road.highway","elementType":"labels.text.fill","stylers":[{"color":"#616161"}]},
-    {"featureType":"road.local","elementType":"labels.text.fill","stylers":[{"color":"#9e9e9e"}]},
-    {"featureType":"transit.line","elementType":"geometry","stylers":[{"color":"#e5e5e5"}]},
-    {"featureType":"transit.station","elementType":"geometry","stylers":[{"color":"#eeeeee"}]},
-    {"featureType":"water","elementType":"geometry","stylers":[{"color":"#c9c9c9"}]},
-    {"featureType":"water","elementType":"labels.text.fill","stylers":[{"color":"#9e9e9e"}]}
-  ]''';
+  Future<String?> _googleNearbyPlaceLabel(
+      double lat, double lng, String googleKey) async {
+    try {
+      final uri =
+          Uri.parse('https://places.googleapis.com/v1/places:searchNearby');
+      final response = await http
+          .post(
+            uri,
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Goog-Api-Key': googleKey,
+              'X-Goog-FieldMask':
+                  'places.displayName,places.shortFormattedAddress',
+            },
+            body: jsonEncode({
+              'maxResultCount': 1,
+              'rankPreference': 'DISTANCE',
+              'languageCode': 'en',
+              'locationRestriction': {
+                'circle': {
+                  'center': {'latitude': lat, 'longitude': lng},
+                  'radius': 65.0,
+                },
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 5));
+
+      if (response.statusCode == 200) {
+        final json = jsonDecode(response.body) as Map<String, dynamic>;
+        final places = json['places'] as List?;
+        if (places != null && places.isNotEmpty) {
+          final p = places.first as Map<String, dynamic>;
+          final name =
+              (p['displayName'] as Map<String, dynamic>?)?['text']?.toString().trim() ??
+                  '';
+          final shortAddr =
+              p['shortFormattedAddress']?.toString().trim() ?? '';
+          if (name.isNotEmpty) {
+            if (shortAddr.isNotEmpty &&
+                !shortAddr.toLowerCase().contains(name.toLowerCase())) {
+              final area = shortAddr
+                  .split(',')
+                  .map((e) => e.trim())
+                  .where((e) => e.isNotEmpty && !_plusCodePattern.hasMatch(e))
+                  .take(2)
+                  .join(', ');
+              return area.isNotEmpty ? '$name, $area' : name;
+            }
+            return shortAddr.isNotEmpty ? shortAddr : name;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
 
   // ─── Bearing calculation ──────────────────────────────────────────────────
   double calculateBearing(LatLng from, LatLng to) {
@@ -352,62 +831,5 @@ class MapsService {
     final x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLng);
     final bearing = atan2(y, x) * 180 / pi;
     return (bearing + 360) % 360;
-  }
-
-  // ─── Marker creation helpers ──────────────────────────────────────────────
-  Marker createDriverMarker({
-    required String driverId,
-    required LatLng position,
-    double rotation = 0,
-    VoidCallback? onTap,
-  }) {
-    return Marker(
-      markerId: MarkerId('driver_$driverId'),
-      position: position,
-      rotation: rotation,
-      anchor: const Offset(0.5, 0.5),
-      infoWindow: const InfoWindow(title: 'Driver'),
-      onTap: onTap,
-    );
-  }
-
-  Marker createPickupMarker({
-    required LatLng position,
-    required String label,
-  }) {
-    return Marker(
-      markerId: const MarkerId('pickup'),
-      position: position,
-      infoWindow: InfoWindow(title: label),
-    );
-  }
-
-  Marker createDropoffMarker({
-    required LatLng position,
-    required String label,
-  }) {
-    return Marker(
-      markerId: const MarkerId('dropoff'),
-      position: position,
-      infoWindow: InfoWindow(title: label),
-    );
-  }
-
-  Polyline createRoutePolyline({
-    required List<LatLng> points,
-    Color color = Colors.black,
-    double width = 5,
-    String id = 'route',
-  }) {
-    return Polyline(
-      polylineId: PolylineId(id),
-      color: color,
-      width: width.toInt(),
-      points: points,
-      patterns: [],
-      jointType: JointType.round,
-      startCap: Cap.roundCap,
-      endCap: Cap.roundCap,
-    );
   }
 }

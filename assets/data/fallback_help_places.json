@@ -1,0 +1,73 @@
+[
+  {
+    "id": "placeholder_police_1",
+    "type": "police",
+    "name": "PLACEHOLDER — Police Station (Central Zone)",
+    "address": "PLACEHOLDER Address — Replace with verified local station address",
+    "phone": "112",
+    "lat": 26.912,
+    "lng": 75.787,
+    "is_24x7": true
+  },
+  {
+    "id": "placeholder_police_2",
+    "type": "police",
+    "name": "PLACEHOLDER — Police Station (Malviya Nagar Zone)",
+    "address": "PLACEHOLDER Address — Replace with verified local station address",
+    "phone": "112",
+    "lat": 26.855,
+    "lng": 75.815,
+    "is_24x7": true
+  },
+  {
+    "id": "placeholder_police_3",
+    "type": "police",
+    "name": "PLACEHOLDER — Women Helpline Desk (Sitapura Zone)",
+    "address": "PLACEHOLDER Address — Replace with verified local station address",
+    "phone": "1091",
+    "lat": 26.785,
+    "lng": 75.829,
+    "is_24x7": true
+  },
+  {
+    "id": "placeholder_hospital_1",
+    "type": "hospital",
+    "name": "PLACEHOLDER — Emergency Hospital (Central)",
+    "address": "PLACEHOLDER Address — Replace with verified hospital address",
+    "phone": "108",
+    "lat": 26.905,
+    "lng": 75.806,
+    "is_24x7": true
+  },
+  {
+    "id": "placeholder_hospital_2",
+    "type": "hospital",
+    "name": "PLACEHOLDER — Emergency Hospital (South Jaipur)",
+    "address": "PLACEHOLDER Address — Replace with verified hospital address",
+    "phone": "108",
+    "lat": 26.842,
+    "lng": 75.811,
+    "is_24x7": true
+  },
+  {
+    "id": "placeholder_pharmacy_1",
+    "type": "pharmacy",
+    "name": "PLACEHOLDER — 24x7 Pharmacy (Malviya Nagar)",
+    "address": "PLACEHOLDER Address — Replace with verified 24x7 pharmacy address",
+    "phone": "PLACEHOLDER — Add verified phone",
+    "lat": 26.861,
+    "lng": 75.812,
+    "is_24x7": true
+  },
+  {
+    "id": "placeholder_pharmacy_2",
+    "type": "pharmacy",
+    "name": "PLACEHOLDER — 24x7 Pharmacy (Vaishali Nagar)",
+    "address": "PLACEHOLDER Address — Replace with verified 24x7 pharmacy address",
+    "phone": "PLACEHOLDER — Add verified phone",
+    "lat": 26.911,
+    "lng": 75.748,
+    "is_24x7": true
+  }
+]
+

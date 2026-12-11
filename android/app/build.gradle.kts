@@ -24,10 +24,28 @@ android {
         applicationId = "com.sathchalo.sathchalo"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        minSdk = maxOf(flutter.minSdkVersion, 21)
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        val envFile = listOf(
+            rootProject.file("../.env"),
+            project.file("../../.env"),
+        ).firstOrNull { it.exists() }
+        var googleMapsKey = System.getenv("GOOGLE_MAPS_API_KEY") ?: ""
+        if (envFile != null) {
+            envFile.readLines().forEach { line ->
+                val trimmed = line.trim()
+                if (trimmed.startsWith("GOOGLE_MAPS_API_KEY=")) {
+                    googleMapsKey = trimmed
+                        .substringAfter("GOOGLE_MAPS_API_KEY=")
+                        .trim()
+                        .trim('"', '\'')
+                }
+            }
+        }
+        manifestPlaceholders["googleMapsApiKey"] = googleMapsKey
     }
 
     buildTypes {

@@ -1,5 +1,4 @@
 // lib/presentation/widgets/radar_search_animation.dart
-import 'dart:math';
 import 'package:flutter/material.dart';
 import '../../core/constants/app_theme.dart';
 

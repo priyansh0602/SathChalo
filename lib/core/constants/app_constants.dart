@@ -2,23 +2,46 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 class AppConstants {
   // Supabase
-  static String get supabaseUrl => dotenv.get('SUPABASE_URL', fallback: '');
-  static String get supabaseAnonKey =>
-      dotenv.get('SUPABASE_ANON_KEY', fallback: '');
+  static String get supabaseUrl {
+    try {
+      if (!dotenv.isInitialized) return '';
+      return dotenv.get('SUPABASE_URL', fallback: '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
 
-  // Google Maps
-  static String get googleMapsApiKey =>
-      dotenv.get('GOOGLE_MAPS_API_KEY', fallback: '');
+  static String get supabaseAnonKey {
+    try {
+      if (!dotenv.isInitialized) return '';
+      return dotenv.get('SUPABASE_ANON_KEY', fallback: '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  // Optional Google Maps Platform key (Places New, Geocoding, Routes v2)
+  static String get googleMapsApiKey {
+    try {
+      if (!dotenv.isInitialized) return '';
+      return dotenv.get('GOOGLE_MAPS_API_KEY', fallback: '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static bool get hasGoogleMapsKey => googleMapsApiKey.isNotEmpty;
 
   // App
   static const String appName = 'SathChalo';
-  static const double matchRadiusMeters = 400.0;
+  static const double matchRadiusMeters = 1500.0; // ~1.5 km corridor
+  static const int matchTimeWindowMinutes = 15; // +/- 15 minutes
   static const int otpLength = 4;
   static const int locationHeartbeatSeconds = 3;
 
-  // Map defaults (Delhi)
-  static const double defaultLat = 28.6139;
-  static const double defaultLng = 77.2090;
+  // Map defaults (Jaipur)
+  static const double defaultLat = 26.9124;
+  static const double defaultLng = 75.7873;
   static const double defaultZoom = 14.0;
 
   // Supabase table names
@@ -45,13 +68,18 @@ class AppConstants {
   static const String bookingRejected = 'rejected';
   static const String bookingCompleted = 'completed';
 
-  // Google Directions
-  static const String directionsBaseUrl =
-      'https://maps.googleapis.com/maps/api/directions/json';
-  static const String placesBaseUrl =
-      'https://maps.googleapis.com/maps/api/place/autocomplete/json';
-  static const String geocodeBaseUrl =
-      'https://maps.googleapis.com/maps/api/geocode/json';
+  // Free OpenStreetMap / Photon / Nominatim / OSRM endpoints (no API key required)
+  static const String packageName = 'com.sathchalo.sathchalo';
+  static const String osmTileUrl =
+      'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  static const String photonBaseUrl = 'https://photon.komoot.io/api';
+  static const String photonReverseUrl = 'https://photon.komoot.io/reverse';
+  static const String nominatimSearchUrl =
+      'https://nominatim.openstreetmap.org/search';
+  static const String nominatimReverseUrl =
+      'https://nominatim.openstreetmap.org/reverse';
+  static const String osrmBaseUrl =
+      'https://router.project-osrm.org/route/v1/driving';
 
   // Error messages
   static const String errorLocationPermission =

@@ -2,14 +2,18 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:pin_code_fields/pin_code_fields.dart';
 import '../../../core/constants/app_theme.dart';
 import '../../../domain/entities/ride.dart';
+import '../../providers/app_providers.dart';
 import '../../providers/driver_provider.dart';
 import '../../providers/map_provider.dart';
+import '../../providers/safety_provider.dart';
 import '../../widgets/map_widget.dart';
 import '../../widgets/booking_request_card.dart';
+import '../../widgets/rating_dialog.dart';
+import '../../widgets/safety_panel.dart';
 import '../home/home_screen.dart';
 
 class ActiveRideScreen extends ConsumerStatefulWidget {
@@ -24,6 +28,7 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
     with TickerProviderStateMixin {
   late TabController _tabController;
   Timer? _locationTimer;
+  MapNotifier? _mapNotifier;
   bool _showOtpSheet = false;
   String? _otpBookingId;
   String _otpInput = '';
@@ -33,23 +38,47 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _mapNotifier = ref.read(mapProvider.notifier);
+
+    final driverNotifier = ref.read(driverProvider.notifier);
+    driverNotifier.onDeviationDetected = () {
+      if (mounted) {
+        ref.read(safetyProvider.notifier).triggerRouteDeviation();
+      }
+    };
+
     if (widget.initialRide != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         final ride = widget.initialRide!;
         ref.read(driverProvider.notifier).syncRide(ride);
-        // Pre-populate map data so it's ready on first build
         ref.read(mapProvider.notifier).showActiveRide(ride);
       });
     }
   }
 
-  void _startLocationTracking() {
-    final driverState = ref.read(driverProvider);
-    final ride = driverState.activeRide;
-    if (ride != null) {
-      ref.read(mapProvider.notifier).startLocationUpload(ride.id);
-      // Sync map to show the route
-      ref.read(mapProvider.notifier).showActiveRide(ride);
+  void _startActiveSafetyAndLocation(Ride ride) {
+    final profile = ref.read(authProvider);
+    final driverId = profile?.id;
+    _mapNotifier?.startLocationUpload(ride.id, driverId: driverId);
+
+    final safetyNotifier = ref.read(safetyProvider.notifier);
+    safetyNotifier.onStopSharingCallback = () {
+      _mapNotifier?.stopLocationUpload();
+    };
+    if (!ref.read(safetyProvider).isTripActive) {
+      safetyNotifier.startSafeTrip(
+        rideId: ride.id,
+        routeLabel: '${ride.originAddress} → ${ride.destinationAddress}',
+        vehicleLabel:
+            '${profile?.vehicleNumber ?? ride.vehiclePlate ?? ''} ${profile?.vehicleModel ?? ride.vehicleModel ?? ''}'
+                .trim(),
+        partnerLabel: ride.driverName,
+        communityLabel: profile?.institutionName ?? 'Verified Community',
+        contacts: profile?.trustedContacts ?? const [],
+        initialLat: ride.origin.latitude,
+        initialLng: ride.origin.longitude,
+        checklistAlreadyCompleted: true,
+      );
     }
   }
 
@@ -57,7 +86,7 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
   void dispose() {
     _tabController.dispose();
     _locationTimer?.cancel();
-    ref.read(mapProvider.notifier).stopLocationUpload();
+    _mapNotifier?.stopLocationUpload();
     super.dispose();
   }
 
@@ -105,13 +134,32 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
     final driverState = ref.watch(driverProvider);
     final mapState = ref.watch(mapProvider);
 
-    // Reactively update map when ride is available or changes
+    // Reactively update map route preview (do NOT upload live GPS until trip is active!)
     ref.listen(driverProvider.select((s) => s.activeRide), (prev, next) {
       if (next != null) {
         Future.microtask(() {
+          if (!mounted) return;
           ref.read(mapProvider.notifier).showActiveRide(next);
-          ref.read(mapProvider.notifier).startLocationUpload(next.id);
         });
+      }
+    });
+
+    // Only share GPS location while trip is ACTIVE (isOnRide == true)
+    ref.listen(driverProvider.select((s) => s.isOnRide), (prev, next) {
+      final ride = ref.read(driverProvider).activeRide;
+      if (next && ride != null) {
+        Future.microtask(() {
+          if (mounted) _startActiveSafetyAndLocation(ride);
+        });
+      }
+    });
+
+    // Forward live location coordinates to safety view only while sharing
+    ref.listen(mapProvider.select((s) => s.currentLocation), (prev, next) {
+      if (next != null && ref.read(safetyProvider).isSharingLocation) {
+        ref
+            .read(safetyProvider.notifier)
+            .updateLivePosition(next.latitude, next.longitude);
       }
     });
 
@@ -181,38 +229,6 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
     );
   }
 
-  Widget _buildMapLoadingOverlay() {
-    return Container(
-      color: const Color(0xFF1A1A1A),
-      child: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            _SearchingIndicator(),
-            const SizedBox(height: 24),
-            Text(
-              'Initializing Map...',
-              style: TextStyle(
-                color: Colors.white.withOpacity(0.9),
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.5,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Acquiring graphics surface...',
-              style: TextStyle(
-                color: Colors.white.withOpacity(0.4),
-                fontSize: 13,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _topChip({
     required IconData icon,
     required String label,
@@ -247,15 +263,19 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
     final accepted = state.rideBookings.where((b) => b.isAccepted || b.isActive).toList();
 
     return Container(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.of(context).size.height * 0.62,
+      ),
       decoration: const BoxDecoration(
         color: Color(0xFF111111),
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       padding: const EdgeInsets.all(16),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
           // Drag handle
           Center(
             child: Container(
@@ -345,7 +365,39 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
             ),
           ],
 
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
+
+          if (state.isOnRide) ...[
+            SafetyPanel(
+              darkMode: true,
+              onStopSharing: () => _mapNotifier?.stopLocationUpload(),
+              onReachedSafely: () => _finishTripWithRating(state),
+            ),
+            const SizedBox(height: 12),
+          ] else ...[
+            SizedBox(
+              width: double.infinity,
+              height: 50,
+              child: ElevatedButton.icon(
+                onPressed: () {
+                  ref.read(driverProvider.notifier).startRide();
+                  if (state.activeRide != null) {
+                    _startActiveSafetyAndLocation(state.activeRide!);
+                  }
+                },
+                icon: const Icon(Icons.play_arrow_rounded, size: 20),
+                label: const Text('Start Active Trip & Safety Sharing',
+                    style: TextStyle(fontWeight: FontWeight.w800)),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.accentGreen,
+                  foregroundColor: Colors.black,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
 
           // End Ride button
           SizedBox(
@@ -362,7 +414,8 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
             ),
           ),
           const SizedBox(height: 12),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -674,13 +727,9 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
           TextButton(
             onPressed: () async {
               Navigator.pop(ctx);
-              await ref.read(driverProvider.notifier).endRide();
-              if (mounted) {
-                Navigator.of(context).pushAndRemoveUntil(
-                  MaterialPageRoute(builder: (_) => const HomeScreen()),
-                  (_) => false,
-                );
-              }
+              ref.read(safetyProvider.notifier).confirmReachedSafely();
+              _mapNotifier?.stopLocationUpload();
+              await _finishTripWithRating(ref.read(driverProvider));
             },
             child: const Text('End Ride',
                 style: TextStyle(
@@ -689,6 +738,65 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
           ),
         ],
       ),
+    );
+  }
+
+  Future<void> _finishTripWithRating(DriverState state) async {
+    final ride = state.activeRide;
+    final profile = ref.read(authProvider);
+    final accepted = state.rideBookings
+        .where((b) => b.isAccepted || b.isActive)
+        .toList();
+    final passengerName = accepted.isNotEmpty
+        ? (accepted.first.passengerName ?? 'Passenger')
+        : 'Community Passenger';
+
+    int? givenRating;
+    String? givenFeedback;
+    if (mounted && accepted.isNotEmpty) {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => RatingDialog(
+          partnerName: passengerName,
+          isDriver: false,
+          onSubmit: (rating, feedback) {
+            givenRating = rating > 0 ? rating : null;
+            givenFeedback = feedback;
+          },
+        ),
+      );
+    }
+
+    if (profile != null && ride != null) {
+      await ref.read(localStorageServiceProvider).addRideHistoryEntry(
+            userId: profile.id,
+            role: 'driver',
+            originAddress: ride.originAddress,
+            destinationAddress: ride.destinationAddress,
+            distanceKm: 8.0,
+            fuelSavedInr: 40,
+            partnerName: passengerName,
+            ratingGiven: givenRating,
+            feedback: givenFeedback,
+            institutionName: profile.institutionName,
+          );
+      if (givenRating != null && accepted.isNotEmpty) {
+        await ref.read(supabaseDataSourceProvider).submitRating(
+              rideId: ride.id,
+              raterId: profile.id,
+              rateeId: accepted.first.passengerId,
+              rating: givenRating!,
+              feedback: givenFeedback,
+            );
+      }
+    }
+
+    await ref.read(driverProvider.notifier).endRide();
+    if (!mounted) return;
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const HomeScreen()),
+      (_) => false,
     );
   }
 

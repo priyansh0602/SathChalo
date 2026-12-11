@@ -1,7 +1,44 @@
-import 'package:google_maps_flutter/google_maps_flutter.dart';
-import '../../domain/entities/ride.dart';
+import 'package:latlong2/latlong.dart';
 import '../../domain/entities/entities.dart';
-import '../../domain/entities/live_location.dart';
+
+/// Masks phone numbers (e.g. "+91 9876543210" -> "••••••3210") until a match
+/// is accepted.
+String maskPhoneNumber(String? phone) {
+  if (phone == null || phone.trim().isEmpty) return 'Hidden until accepted';
+  final digits = phone.replaceAll(RegExp(r'\D'), '');
+  if (digits.length < 4) return '••••';
+  return '••••••${digits.substring(digits.length - 4)}';
+}
+
+class TrustedContact {
+  final String id;
+  final String name;
+  final String phone;
+  final String relation;
+
+  const TrustedContact({
+    required this.id,
+    required this.name,
+    required this.phone,
+    this.relation = 'Family',
+  });
+
+  factory TrustedContact.fromJson(Map<String, dynamic> json) {
+    return TrustedContact(
+      id: json['id']?.toString() ?? '',
+      name: json['name']?.toString() ?? '',
+      phone: json['phone']?.toString() ?? '',
+      relation: json['relation']?.toString() ?? 'Family',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'phone': phone,
+        'relation': relation,
+      };
+}
 
 class ProfileModel {
   final String id;
@@ -18,6 +55,15 @@ class ProfileModel {
   final String? aadhaarLastFour;
   final String? gender;
   final DateTime? dob;
+  final String? institutionName;
+  final String? institutionEmail;
+  final String? institutionId;
+  final String? communityDomain;
+  final bool isInstitutionVerified;
+  final bool isWomenVerified;
+  final bool trustedCircleOnly;
+  final List<String> circleTags;
+  final List<TrustedContact> trustedContacts;
   final DateTime createdAt;
 
   const ProfileModel({
@@ -35,16 +81,27 @@ class ProfileModel {
     this.aadhaarLastFour,
     this.gender,
     this.dob,
+    this.institutionName,
+    this.institutionEmail,
+    this.institutionId,
+    this.communityDomain,
+    this.isInstitutionVerified = false,
+    this.isWomenVerified = false,
+    this.trustedCircleOnly = false,
+    this.circleTags = const [],
+    this.trustedContacts = const [],
     required this.createdAt,
   });
 
   factory ProfileModel.fromJson(Map<String, dynamic> json) {
+    final rawContacts = json['trusted_contacts'] as List?;
+    final rawTags = json['circle_tags'] as List?;
     return ProfileModel(
       id: json['id'] as String,
       fullName: json['full_name'] as String? ?? '',
       phone: json['phone'] as String? ?? '',
       avatarUrl: json['avatar_url'] as String?,
-      vehicleNumber: json['vehicle_number'] as String?,
+      vehicleNumber: (json['vehicle_number'] ?? json['vehicle_plate']) as String?,
       vehicleModel: json['vehicle_model'] as String?,
       vehicleColor: json['vehicle_color'] as String?,
       isDriver: json['is_driver'] as bool? ?? false,
@@ -53,10 +110,26 @@ class ProfileModel {
       isAadhaarVerified: json['is_aadhaar_verified'] as bool? ?? false,
       aadhaarLastFour: json['aadhaar_last_four'] as String?,
       gender: json['gender'] as String?,
-      dob: json['dob'] != null ? DateTime.parse(json['dob'] as String) : null,
-      createdAt: DateTime.parse(
-        json['created_at'] as String? ?? DateTime.now().toIso8601String(),
-      ),
+      dob: json['dob'] != null ? DateTime.tryParse(json['dob'] as String) : null,
+      institutionName: json['institution_name'] as String?,
+      institutionEmail: json['institution_email'] as String?,
+      institutionId: json['institution_id'] as String?,
+      communityDomain: json['community_domain'] as String?,
+      isInstitutionVerified: json['is_institution_verified'] as bool? ?? false,
+      isWomenVerified: json['is_women_verified'] as bool? ?? false,
+      trustedCircleOnly: json['trusted_circle_only'] as bool? ?? false,
+      circleTags: rawTags != null
+          ? rawTags.map((e) => e.toString()).toList()
+          : const [],
+      trustedContacts: rawContacts != null
+          ? rawContacts
+              .map((e) => TrustedContact.fromJson(e as Map<String, dynamic>))
+              .toList()
+          : const [],
+      createdAt: DateTime.tryParse(
+            json['created_at'] as String? ?? '',
+          ) ??
+          DateTime.now(),
     );
   }
 
@@ -66,7 +139,7 @@ class ProfileModel {
       'full_name': fullName,
       'phone': phone,
       'avatar_url': avatarUrl,
-      'vehicle_number': vehicleNumber,
+      'vehicle_plate': vehicleNumber,
       'vehicle_model': vehicleModel,
       'vehicle_color': vehicleColor,
       'is_driver': isDriver,
@@ -77,6 +150,23 @@ class ProfileModel {
       'gender': gender,
       'dob': dob?.toIso8601String().split('T').first,
       'created_at': createdAt.toIso8601String(),
+    };
+  }
+
+  /// Full serialization used by LocalStorageService.
+  Map<String, dynamic> toLocalJson() {
+    return {
+      ...toJson(),
+      'vehicle_number': vehicleNumber,
+      'institution_name': institutionName,
+      'institution_email': institutionEmail,
+      'institution_id': institutionId,
+      'community_domain': communityDomain,
+      'is_institution_verified': isInstitutionVerified,
+      'is_women_verified': isWomenVerified,
+      'trusted_circle_only': trustedCircleOnly,
+      'circle_tags': circleTags,
+      'trusted_contacts': trustedContacts.map((c) => c.toJson()).toList(),
     };
   }
 
@@ -94,6 +184,15 @@ class ProfileModel {
     String? aadhaarLastFour,
     String? gender,
     DateTime? dob,
+    String? institutionName,
+    String? institutionEmail,
+    String? institutionId,
+    String? communityDomain,
+    bool? isInstitutionVerified,
+    bool? isWomenVerified,
+    bool? trustedCircleOnly,
+    List<String>? circleTags,
+    List<TrustedContact>? trustedContacts,
   }) {
     return ProfileModel(
       id: id,
@@ -110,9 +209,25 @@ class ProfileModel {
       aadhaarLastFour: aadhaarLastFour ?? this.aadhaarLastFour,
       gender: gender ?? this.gender,
       dob: dob ?? this.dob,
+      institutionName: institutionName ?? this.institutionName,
+      institutionEmail: institutionEmail ?? this.institutionEmail,
+      institutionId: institutionId ?? this.institutionId,
+      communityDomain: communityDomain ?? this.communityDomain,
+      isInstitutionVerified:
+          isInstitutionVerified ?? this.isInstitutionVerified,
+      isWomenVerified: isWomenVerified ?? this.isWomenVerified,
+      trustedCircleOnly: trustedCircleOnly ?? this.trustedCircleOnly,
+      circleTags: circleTags ?? this.circleTags,
+      trustedContacts: trustedContacts ?? this.trustedContacts,
       createdAt: createdAt,
     );
   }
+
+  bool get isFemaleVerified =>
+      isAadhaarVerified && (gender?.trim().toLowerCase() == 'female');
+
+  bool get isVerifiedCommunityMember =>
+      isAadhaarVerified || isInstitutionVerified;
 
   String get initials {
     final parts = fullName.trim().split(' ');
@@ -152,6 +267,10 @@ class RideModel {
   final double? pricePerSeat;
   final String? notes;
   final String vehicleType; // 'car' or 'bike'
+  final bool isRecurring;
+  final List<String> recurringDays;
+  final String? communityDomain;
+  final bool isWomenOnly;
   final ProfileModel? driver;
   final DateTime createdAt;
 
@@ -172,11 +291,16 @@ class RideModel {
     this.pricePerSeat,
     this.notes,
     this.vehicleType = 'car',
+    this.isRecurring = false,
+    this.recurringDays = const [],
+    this.communityDomain,
+    this.isWomenOnly = false,
     this.driver,
     required this.createdAt,
   });
 
   factory RideModel.fromJson(Map<String, dynamic> json) {
+    final rawDays = json['recurring_days'] as List?;
     return RideModel(
       id: json['id'] as String,
       driverId: json['driver_id'] as String,
@@ -189,19 +313,27 @@ class RideModel {
       routePolyline: json['route_polyline'] as String? ?? '',
       availableSeats: json['available_seats'] as int? ?? 0,
       totalSeats: json['total_seats'] as int? ?? 1,
-      departureTime: DateTime.parse(
-        json['departure_time'] as String? ?? DateTime.now().toIso8601String(),
-      ),
+      departureTime: DateTime.tryParse(
+            json['departure_time'] as String? ?? '',
+          ) ??
+          DateTime.now(),
       status: json['status'] as String? ?? 'pending',
       pricePerSeat: (json['price_per_seat'] as num?)?.toDouble(),
       notes: json['notes'] as String?,
       vehicleType: json['vehicle_type'] as String? ?? 'car',
+      isRecurring: json['is_recurring'] as bool? ?? false,
+      recurringDays: rawDays != null
+          ? rawDays.map((e) => e.toString()).toList()
+          : const [],
+      communityDomain: json['community_domain'] as String?,
+      isWomenOnly: json['is_women_only'] as bool? ?? false,
       driver: json['driver'] != null
           ? ProfileModel.fromJson(json['driver'] as Map<String, dynamic>)
           : null,
-      createdAt: DateTime.parse(
-        json['created_at'] as String? ?? DateTime.now().toIso8601String(),
-      ),
+      createdAt: DateTime.tryParse(
+            json['created_at'] as String? ?? '',
+          ) ??
+          DateTime.now(),
     );
   }
 
@@ -222,6 +354,10 @@ class RideModel {
     double? pricePerSeat,
     String? notes,
     String? vehicleType,
+    bool? isRecurring,
+    List<String>? recurringDays,
+    String? communityDomain,
+    bool? isWomenOnly,
     ProfileModel? driver,
     DateTime? createdAt,
   }) {
@@ -242,6 +378,10 @@ class RideModel {
       pricePerSeat: pricePerSeat ?? this.pricePerSeat,
       notes: notes ?? this.notes,
       vehicleType: vehicleType ?? this.vehicleType,
+      isRecurring: isRecurring ?? this.isRecurring,
+      recurringDays: recurringDays ?? this.recurringDays,
+      communityDomain: communityDomain ?? this.communityDomain,
+      isWomenOnly: isWomenOnly ?? this.isWomenOnly,
       driver: driver ?? this.driver,
       createdAt: createdAt ?? this.createdAt,
     );
@@ -266,6 +406,25 @@ class RideModel {
         'vehicle_type': vehicleType,
         'created_at': createdAt.toIso8601String(),
       };
+
+  Map<String, dynamic> toLocalJson() => {
+        ...toJson(),
+        'is_recurring': isRecurring,
+        'recurring_days': recurringDays,
+        'community_domain': communityDomain,
+        'is_women_only': isWomenOnly,
+        if (driver != null) 'driver': driver!.toLocalJson(),
+      };
+
+  String get recurringScheduleLabel {
+    if (!isRecurring || recurringDays.isEmpty) return departureTimeFormatted;
+    final days = recurringDays.length == 5 &&
+            recurringDays.contains('Mon') &&
+            recurringDays.contains('Fri')
+        ? 'Mon–Fri'
+        : recurringDays.join(', ');
+    return '$days • $departureTimeFormatted';
+  }
 
   bool get isActive => status == 'in_progress';
   bool get isCompleted => status == 'completed';
@@ -374,7 +533,7 @@ class BookingModel {
       dropoffLat: (json['dropoff_lat'] as num?)?.toDouble() ?? 0,
       dropoffLng: (json['dropoff_lng'] as num?)?.toDouble() ?? 0,
       status: json['status'] as String? ?? 'pending',
-      otp: json['otp'] as String?,
+      otp: (json['otp'] ?? json['otp_code']) as String?,
       otpVerified: json['otp_verified'] as bool? ?? false,
       seatsRequested: json['seats_requested'] as int? ?? 1,
       vehicleType: json['vehicle_type'] as String? ?? 'car',
@@ -416,6 +575,35 @@ class BookingModel {
         'completed_at': completedAt?.toIso8601String(),
       };
 
+  BookingModel copyWith({
+    String? status,
+    bool? otpVerified,
+    DateTime? acceptedAt,
+    DateTime? completedAt,
+  }) {
+    return BookingModel(
+      id: id,
+      rideId: rideId,
+      passengerId: passengerId,
+      pickupAddress: pickupAddress,
+      dropoffAddress: dropoffAddress,
+      pickupLat: pickupLat,
+      pickupLng: pickupLng,
+      dropoffLat: dropoffLat,
+      dropoffLng: dropoffLng,
+      status: status ?? this.status,
+      otp: otp,
+      otpVerified: otpVerified ?? this.otpVerified,
+      seatsRequested: seatsRequested,
+      vehicleType: vehicleType,
+      requestedAt: requestedAt,
+      acceptedAt: acceptedAt ?? this.acceptedAt,
+      completedAt: completedAt ?? this.completedAt,
+      passenger: passenger,
+      ride: ride,
+    );
+  }
+
   bool get isPending => status == 'pending';
   bool get isAccepted => status == 'accepted';
   bool get isActive => status == 'in_progress';
@@ -439,6 +627,7 @@ class BookingModel {
       dropoffLocation: LatLng(dropoffLat, dropoffLng),
       otpCode: otp ?? '',
       otpVerified: otpVerified,
+      seatsRequested: seatsRequested,
       status: _mapStatus(status),
       createdAt: requestedAt ?? DateTime.now(),
     );
@@ -484,10 +673,10 @@ class LiveLocationModel {
 
   factory LiveLocationModel.fromJson(Map<String, dynamic> json) {
     return LiveLocationModel(
-      driverId: json['driver_id'] as String,
-      latitude: (json['latitude'] as num).toDouble(),
-      longitude: (json['longitude'] as num).toDouble(),
-      bearing: (json['bearing'] as num?)?.toDouble(),
+      driverId: (json['driver_id'] ?? json['user_id']) as String,
+      latitude: ((json['latitude'] ?? json['lat']) as num).toDouble(),
+      longitude: ((json['longitude'] ?? json['lng']) as num).toDouble(),
+      bearing: ((json['bearing'] ?? json['heading']) as num?)?.toDouble(),
       speed: (json['speed'] as num?)?.toDouble(),
       updatedAt: DateTime.parse(json['updated_at'] as String),
     );

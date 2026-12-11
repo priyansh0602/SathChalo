@@ -1,13 +1,25 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:latlong2/latlong.dart';
 import '../../../core/constants/app_theme.dart';
-import '../../../data/models/profile_model.dart';
 import '../../../data/models/map_models.dart';
 import '../../../presentation/providers/app_providers.dart';
+import '../common/map_picker_screen.dart';
 import '../passenger/ride_results_sheet.dart';
 
 class SearchScreen extends ConsumerStatefulWidget {
-  const SearchScreen({super.key});
+  /// When true (opened from HomeScreen's Rapido-style bar), selecting a
+  /// location pops back to the Home map so it immediately pinpoints and
+  /// previews the route on the map.
+  final bool returnToMapOnSelect;
+  final bool startOnPickup;
+
+  const SearchScreen({
+    super.key,
+    this.returnToMapOnSelect = false,
+    this.startOnPickup = false,
+  });
 
   @override
   ConsumerState<SearchScreen> createState() => _SearchScreenState();
@@ -18,22 +30,32 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   final _dropoffCtrl = TextEditingController();
   final _pickupFocus = FocusNode();
   final _dropoffFocus = FocusNode();
+  Timer? _debounce;
 
   @override
   void initState() {
     super.initState();
 
-    // Pre-fill pickup from current location
+    // Pre-fill pickup/dropoff from state
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final searchState = ref.read(searchProvider);
       if (searchState.pickupAddress.isNotEmpty) {
         _pickupCtrl.text = searchState.pickupAddress;
       }
+      if (searchState.dropoffAddress.isNotEmpty) {
+        _dropoffCtrl.text = searchState.dropoffAddress;
+      }
 
-      // Focus dropoff after short delay
-      Future.delayed(const Duration(milliseconds: 300), () {
-        if (mounted) _dropoffFocus.requestFocus();
-      });
+      // Focus requested field cleanly
+      if (widget.startOnPickup) {
+        Future.delayed(const Duration(milliseconds: 250), () {
+          if (mounted) _pickupFocus.requestFocus();
+        });
+      } else if (searchState.dropoffLatLng == null || widget.returnToMapOnSelect) {
+        Future.delayed(const Duration(milliseconds: 250), () {
+          if (mounted) _dropoffFocus.requestFocus();
+        });
+      }
     });
 
     _dropoffFocus.addListener(() {
@@ -51,6 +73,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _pickupCtrl.dispose();
     _dropoffCtrl.dispose();
     _pickupFocus.dispose();
@@ -59,8 +82,49 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   }
 
   void _onInputChanged(String value) {
-    final bias = ref.read(currentLatLngProvider);
-    ref.read(searchProvider.notifier).searchPlaces(value, biasLocation: bias);
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 350), () {
+      if (!mounted) return;
+      final bias = ref.read(currentLatLngProvider);
+      ref.read(searchProvider.notifier).searchPlaces(value, biasLocation: bias);
+    });
+  }
+
+  Future<void> _pickOnMap({required bool isPickup}) async {
+    FocusScope.of(context).unfocus();
+    final state = ref.read(searchProvider);
+    final result = await Navigator.push<PickedLocation>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MapPickerScreen(
+          title: isPickup ? 'Pinpoint Pickup Location' : 'Pinpoint Dropoff Location',
+          initialPosition: isPickup
+              ? (state.pickupLatLng ?? ref.read(currentLatLngProvider))
+              : (state.dropoffLatLng ??
+                  state.pickupLatLng ??
+                  ref.read(currentLatLngProvider)),
+          initialAddress: isPickup ? state.pickupAddress : state.dropoffAddress,
+          pinColor: isPickup ? AppTheme.accentGreen : AppTheme.errorRed,
+        ),
+      ),
+    );
+    if (result == null || !mounted) return;
+
+    if (isPickup) {
+      _pickupCtrl.text = result.address;
+      ref
+          .read(searchProvider.notifier)
+          .setPickupPin(result.latLng, result.address);
+    } else {
+      _dropoffCtrl.text = result.address;
+      ref
+          .read(searchProvider.notifier)
+          .setDropoffPin(result.latLng, result.address);
+    }
+
+    if (widget.returnToMapOnSelect && mounted) {
+      Navigator.pop(context, true);
+    }
   }
 
   Future<void> _onInputSubmitted() async {
@@ -81,11 +145,14 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       _dropoffCtrl.text = suggestion.fullText;
     }
 
+    if (widget.returnToMapOnSelect) {
+      if (mounted) Navigator.pop(context, true);
+      return;
+    }
+
     // If both set, proceed to search
     if (state.isComplete) {
       _proceedToResults();
-    } else if (!state.isSearchingPickup) {
-      // dropoff selected, focus it done; now search
     }
   }
 
@@ -177,8 +244,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                             isActive: searchState.isSearchingPickup,
                             onChanged: _onInputChanged,
                             onSubmitted: (_) => _onInputSubmitted(),
+                            onPinTap: () => _pickOnMap(isPickup: true),
                             onClear: () {
                               _pickupCtrl.clear();
+                              ref.read(searchProvider.notifier).clearPickup();
                               ref
                                   .read(searchProvider.notifier)
                                   .setSearchingPickup(true);
@@ -196,6 +265,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                             isActive: !searchState.isSearchingPickup,
                             onChanged: _onInputChanged,
                             onSubmitted: (_) => _onInputSubmitted(),
+                            onPinTap: () => _pickOnMap(isPickup: false),
                             onClear: () {
                               _dropoffCtrl.clear();
                               ref
@@ -240,12 +310,15 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                         isComplete: searchState.isComplete,
                         pickupSet: searchState.pickupLatLng != null,
                         dropoffSet: searchState.dropoffLatLng != null,
+                        onPickOnMap: () => _pickOnMap(
+                          isPickup: searchState.isSearchingPickup,
+                        ),
                         onPopularPlaceTapped: (place) {
-                          // Create a mock suggestion for popular place to trigger the flow
                           _onSuggestionSelected(PlaceSuggestion(
-                            placeId: place.name, // Will fallback to text search conceptually
+                            placeId: place.name,
                             mainText: place.name,
                             secondaryText: place.area,
+                            location: place.location,
                           ));
                         },
                       ),
@@ -349,6 +422,49 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                       ),
                     ),
                   ],
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      const Text('Departure Time',
+                          style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.textSecondary)),
+                      const Spacer(),
+                      ActionChip(
+                        avatar: const Icon(Icons.schedule_rounded, size: 16),
+                        label: Text(
+                          searchState.requestedTime == null
+                              ? 'Any / Now (±15m)'
+                              : '${searchState.requestedTime!.hour.toString().padLeft(2, '0')}:${searchState.requestedTime!.minute.toString().padLeft(2, '0')} (±15m)',
+                          style: const TextStyle(
+                              fontSize: 12, fontWeight: FontWeight.w700),
+                        ),
+                        onPressed: () async {
+                          final now = DateTime.now();
+                          final picked = await showTimePicker(
+                            context: context,
+                            initialTime: TimeOfDay.fromDateTime(
+                                searchState.requestedTime ?? now),
+                          );
+                          if (picked != null) {
+                            ref
+                                .read(searchProvider.notifier)
+                                .setRequestedTime(DateTime(now.year, now.month,
+                                    now.day, picked.hour, picked.minute));
+                          }
+                        },
+                      ),
+                      if (searchState.requestedTime != null)
+                        IconButton(
+                          tooltip: 'Clear time filter',
+                          icon: const Icon(Icons.close, size: 16),
+                          onPressed: () => ref
+                              .read(searchProvider.notifier)
+                              .setRequestedTime(null),
+                        ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -397,6 +513,7 @@ class _LocationInput extends StatelessWidget {
   final ValueChanged<String> onChanged;
   final ValueChanged<String>? onSubmitted;
   final VoidCallback onClear;
+  final VoidCallback onPinTap;
 
   const _LocationInput({
     required this.controller,
@@ -406,35 +523,50 @@ class _LocationInput extends StatelessWidget {
     required this.onChanged,
     this.onSubmitted,
     required this.onClear,
+    required this.onPinTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    return TextField(
-      controller: controller,
-      focusNode: focusNode,
-      onChanged: onChanged,
-      onSubmitted: onSubmitted,
-      style: const TextStyle(
-          fontSize: 15,
-          fontWeight: FontWeight.w500,
-          color: AppTheme.textPrimary),
-      decoration: InputDecoration(
-        hintText: hint,
-        hintStyle: const TextStyle(
-            color: AppTheme.textHint, fontSize: 15),
-        border: InputBorder.none,
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 0, vertical: 12),
-        suffixIcon: controller.text.isNotEmpty
-            ? GestureDetector(
-                onTap: onClear,
-                child: const Icon(Icons.close,
-                    size: 18, color: AppTheme.textSecondary),
-              )
-            : null,
-        filled: false,
-      ),
+    return Row(
+      children: [
+        Expanded(
+          child: TextField(
+            controller: controller,
+            focusNode: focusNode,
+            onChanged: onChanged,
+            onSubmitted: onSubmitted,
+            style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w500,
+                color: AppTheme.textPrimary),
+            decoration: InputDecoration(
+              hintText: hint,
+              hintStyle:
+                  const TextStyle(color: AppTheme.textHint, fontSize: 15),
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 0, vertical: 12),
+              suffixIcon: controller.text.isNotEmpty
+                  ? GestureDetector(
+                      onTap: onClear,
+                      child: const Icon(Icons.close,
+                          size: 18, color: AppTheme.textSecondary),
+                    )
+                  : null,
+              filled: false,
+            ),
+          ),
+        ),
+        IconButton(
+          tooltip: 'Pin on map',
+          icon: const Icon(Icons.add_location_alt_outlined,
+              size: 20, color: AppTheme.primary),
+          onPressed: onPinTap,
+        ),
+      ],
     );
   }
 }
@@ -504,6 +636,7 @@ class _EmptyState extends StatelessWidget {
   final bool isComplete;
   final bool pickupSet;
   final bool dropoffSet;
+  final VoidCallback onPickOnMap;
   final ValueChanged<_PopularPlace> onPopularPlaceTapped;
 
   const _EmptyState({
@@ -511,6 +644,7 @@ class _EmptyState extends StatelessWidget {
     required this.isComplete,
     required this.pickupSet,
     required this.dropoffSet,
+    required this.onPickOnMap,
     required this.onPopularPlaceTapped,
   });
 
@@ -521,17 +655,22 @@ class _EmptyState extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Status chips
+          // Status chips + Pick on map shortcut
           Row(
             children: [
-              _StatusChip(
-                  label: 'Pickup', isSet: pickupSet),
+              _StatusChip(label: 'Pickup', isSet: pickupSet),
               const SizedBox(width: 8),
-              _StatusChip(
-                  label: 'Dropoff', isSet: dropoffSet),
+              _StatusChip(label: 'Dropoff', isSet: dropoffSet),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: onPickOnMap,
+                icon: const Icon(Icons.map_outlined, size: 16),
+                label: const Text('Pin on Map',
+                    style: TextStyle(fontWeight: FontWeight.w700)),
+              ),
             ],
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 16),
 
           const Text('Popular Places',
               style: TextStyle(
@@ -552,20 +691,29 @@ class _EmptyState extends StatelessWidget {
   static const _popularPlaces = [
     _PopularPlace(
         icon: Icons.train_outlined,
-        name: 'New Delhi Railway Station',
-        area: 'Paharganj, Delhi'),
+        name: 'Jaipur Junction Railway Station',
+        area: 'Gopalbari, Jaipur',
+        location: LatLng(26.9196, 75.7880)),
     _PopularPlace(
-        icon: Icons.flight_outlined,
-        name: 'Indira Gandhi Airport',
-        area: 'Delhi Aerocity'),
+        icon: Icons.flight_takeoff_rounded,
+        name: 'Jaipur International Airport',
+        area: 'Sanganer, Jaipur',
+        location: LatLng(26.8242, 75.8122)),
     _PopularPlace(
-        icon: Icons.store_outlined,
-        name: 'Connaught Place',
-        area: 'Central Delhi'),
+        icon: Icons.directions_bus_outlined,
+        name: 'Sindhi Camp Bus Stand',
+        area: 'Station Road, Jaipur',
+        location: LatLng(26.9225, 75.7989)),
     _PopularPlace(
-        icon: Icons.business_outlined,
-        name: 'Cyber City',
-        area: 'Gurugram, Haryana'),
+        icon: Icons.shopping_bag_outlined,
+        name: 'World Trade Park (WTP)',
+        area: 'JLN Marg, Malviya Nagar',
+        location: LatLng(26.8549, 75.8049)),
+    _PopularPlace(
+        icon: Icons.home_work_outlined,
+        name: 'Vaishali Nagar',
+        area: 'Amrapali Circle, Jaipur',
+        location: LatLng(26.9124, 75.7438)),
   ];
 }
 
@@ -611,8 +759,13 @@ class _PopularPlace {
   final IconData icon;
   final String name;
   final String area;
-  const _PopularPlace(
-      {required this.icon, required this.name, required this.area});
+  final LatLng? location;
+  const _PopularPlace({
+    required this.icon,
+    required this.name,
+    required this.area,
+    this.location,
+  });
 }
 
 class _PopularPlaceTile extends StatelessWidget {

@@ -1,11 +1,10 @@
 // lib/presentation/providers/ride_search_provider.dart
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../data/datasources/maps_service.dart';
 import '../../data/datasources/supabase_datasource.dart';
-import '../../data/models/profile_model.dart';
 import '../../data/models/map_models.dart';
 import '../../domain/entities/ride.dart';
 import '../../domain/entities/live_location.dart';
@@ -107,16 +106,13 @@ enum SearchStep {
 class RideSearchNotifier extends StateNotifier<RideSearchState> {
   final MapsService _maps;
   final SupabaseDataSource _db;
+  final String? Function() _getCurrentUserId;
   Timer? _debounceTimer;
   RealtimeChannel? _bookingChannel;
   RealtimeChannel? _locationChannel;
   Timer? _ghostDriverTimer;
-  String _sessionToken = '';
-
-  RideSearchNotifier(this._maps, this._db)
-      : super(const RideSearchState()) {
-    _sessionToken = DateTime.now().millisecondsSinceEpoch.toString();
-  }
+  RideSearchNotifier(this._maps, this._db, this._getCurrentUserId)
+      : super(const RideSearchState());
 
   // ── Auto-fill pickup from GPS ──────────────────────────────
   Future<void> autoFillPickup(LatLng location) async {
@@ -177,7 +173,8 @@ class RideSearchNotifier extends StateNotifier<RideSearchState> {
       PlaceSuggestion suggestion, bool isPickup) async {
     state = state.copyWith(isLoadingSuggestions: true, suggestions: []);
     try {
-      final latLng = await _maps.getPlaceLatLng(suggestion.placeId);
+      final latLng = suggestion.location ??
+          await _maps.getPlaceLatLng(suggestion.placeId, suggestion: suggestion);
       if (latLng == null) {
         state = state.copyWith(
             isLoadingSuggestions: false,
@@ -258,9 +255,13 @@ class RideSearchNotifier extends StateNotifier<RideSearchState> {
 
     state = state.copyWith(isSearching: true);
     try {
+      final passengerId = _getCurrentUserId() ?? _db.currentUserId;
+      if (passengerId == null) {
+        throw Exception('Please sign in first to book a ride.');
+      }
       final result = await _db.createBooking(
         rideId: ride.id,
-        passengerId: _db.currentUserId!,
+        passengerId: passengerId,
         pickupAddress: state.pickupAddress,
         dropoffAddress: state.dropoffAddress,
         pickupLat: state.pickupLocation!.latitude,
@@ -299,8 +300,10 @@ class RideSearchNotifier extends StateNotifier<RideSearchState> {
   // ── Listen for driver's accept/reject ─────────────────────
   void _subscribeToBookingUpdates(
       String bookingId, String driverId) {
+    final passengerId = _getCurrentUserId() ?? _db.currentUserId;
+    if (passengerId == null) return;
     _bookingChannel = _db.subscribeToPassengerBooking(
-      passengerId: _db.currentUserId!,
+      passengerId: passengerId,
       onUpdate: (booking) {
         if (booking.id != bookingId) return;
         final newStatus = booking.status;
@@ -375,8 +378,10 @@ class RideSearchNotifier extends StateNotifier<RideSearchState> {
 
 final rideSearchProvider =
     StateNotifierProvider<RideSearchNotifier, RideSearchState>((ref) {
+  final db = ref.read(supabaseDataSourceProvider);
   return RideSearchNotifier(
     ref.read(mapsServiceProvider),
-    ref.read(supabaseDataSourceProvider),
+    db,
+    () => ref.read(authProvider)?.id ?? db.currentUserId,
   );
 });

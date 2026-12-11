@@ -1,14 +1,13 @@
 // lib/presentation/providers/driver_provider.dart
 import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import '../../data/datasources/local_storage_service.dart';
 import '../../data/datasources/maps_service.dart';
 import '../../data/datasources/supabase_datasource.dart';
-import '../../data/models/profile_model.dart';
 import '../../data/models/map_models.dart';
 import '../../domain/entities/ride.dart';
-import '../../domain/entities/live_location.dart' as ent;
 import 'app_providers.dart';
 import 'map_provider.dart';
 
@@ -112,14 +111,23 @@ enum DriverStep {
 class DriverNotifier extends StateNotifier<DriverState> {
   final MapsService _maps;
   final SupabaseDataSource _db;
+  final LocalStorageService _storage;
   Timer? _debounceTimer;
   RealtimeChannel? _bookingChannel;
   Timer? _proximityCheckTimer;
   Timer? _passengersRefreshTimer;
   Timer? _deviationCheckTimer;
   final LatLng? Function() _getCurrentLocation;
+  final String? Function() _getCurrentUserId;
+  void Function()? onDeviationDetected;
 
-  DriverNotifier(this._maps, this._db, this._getCurrentLocation) : super(const DriverState());
+  DriverNotifier(
+    this._maps,
+    this._db,
+    this._storage,
+    this._getCurrentLocation,
+    this._getCurrentUserId,
+  ) : super(const DriverState());
 
   void syncRide(Ride ride, [List<Map<String, dynamic>>? passengers]) {
     state = state.copyWith(
@@ -213,7 +221,11 @@ class DriverNotifier extends StateNotifier<DriverState> {
     );
 
     try {
-      final latLng = await _maps.getPlaceLatLng(suggestion.placeId);
+      final latLng = suggestion.location ??
+          await _maps.getPlaceLatLng(
+            suggestion.placeId,
+            suggestion: suggestion,
+          );
       if (latLng == null) throw Exception('Could not get coordinates');
 
       state = state.copyWith(destinationLocation: latLng);
@@ -260,7 +272,10 @@ class DriverNotifier extends StateNotifier<DriverState> {
 
     state = state.copyWith(isLoading: true);
     try {
-      final driverId = _db.currentUserId!;
+      final driverId = _getCurrentUserId() ?? _db.currentUserId;
+      if (driverId == null) {
+        throw Exception('Please sign in first to publish a ride.');
+      }
 
       // CLEANUP: Cancel any phantom duplicate rides before creating a new one!
       await _db.cancelAllMyPreviousRides(driverId);
@@ -323,60 +338,183 @@ class DriverNotifier extends StateNotifier<DriverState> {
 
   // ── Accept a booking ───────────────────────────────────────
   Future<void> acceptBooking(String bookingId) async {
-    // Check if there are available seats before accepting
     if (state.activeRide == null) return;
+    final match = state.rideBookings.where((b) => b.id == bookingId).toList();
+    final seatsNeeded = match.isNotEmpty ? match.first.seatsRequested : 1;
     final currentSeats = state.availableSeats;
-    final acceptedCount = state.rideBookings.where((b) => b.isAccepted || b.isActive).length;
-    if (acceptedCount >= currentSeats) {
-      state = state.copyWith(errorMessage: 'No seats available');
+    if (currentSeats < seatsNeeded) {
+      state = state.copyWith(errorMessage: 'Not enough seats available');
       return;
     }
 
-    await _db.updateBookingStatus(
-      bookingId: bookingId,
-      status: 'accepted',
-    );
-    // Decrement seat count in Supabase
-    await _db.decrementAvailableSeats(state.activeRide!.id);
-    state = state.copyWith(availableSeats: currentSeats > 0 ? currentSeats - 1 : 0);
-    _loadBookings();
+    try {
+      if (!bookingId.startsWith('local_')) {
+        try {
+          await _db.updateBookingStatus(
+            bookingId: bookingId,
+            status: 'accepted',
+          );
+          await _db.decrementAvailableSeats(
+            state.activeRide!.id,
+            count: seatsNeeded,
+          );
+        } catch (_) {
+          await _updateLocalBookingStatus(bookingId, 'accepted');
+        }
+      } else {
+        await _updateLocalBookingStatus(bookingId, 'accepted');
+      }
+      await _storage.decrementLocalRideSeats(state.activeRide!.id, seatsNeeded);
+
+      final nextSeats = (currentSeats - seatsNeeded).clamp(0, currentSeats);
+      final updatedList = state.rideBookings
+          .map((b) =>
+              b.id == bookingId ? b.copyWith(status: BookingStatus.accepted) : b)
+          .toList();
+      state = state.copyWith(
+        availableSeats: nextSeats,
+        rideBookings: updatedList,
+      );
+      await _loadBookings();
+    } catch (e) {
+      state = state.copyWith(errorMessage: 'Could not accept booking: $e');
+    }
   }
 
   Future<void> rejectBooking(String bookingId) async {
-    await _db.updateBookingStatus(
-      bookingId: bookingId,
-      status: 'rejected',
+    try {
+      final match = state.rideBookings.where((b) => b.id == bookingId).toList();
+      final wasAccepted = match.isNotEmpty &&
+          (match.first.isAccepted || match.first.isActive);
+      final seatsToRestore = match.isNotEmpty ? match.first.seatsRequested : 1;
+
+      if (!bookingId.startsWith('local_')) {
+        try {
+          await _db.updateBookingStatus(
+            bookingId: bookingId,
+            status: 'rejected',
+          );
+          if (wasAccepted && state.activeRide != null) {
+            await _db.incrementAvailableSeats(
+              state.activeRide!.id,
+              count: seatsToRestore,
+            );
+          }
+        } catch (_) {
+          await _updateLocalBookingStatus(bookingId, 'rejected');
+        }
+      } else {
+        await _updateLocalBookingStatus(bookingId, 'rejected');
+      }
+
+      if (wasAccepted && state.activeRide != null) {
+        await _storage.restoreLocalRideSeats(
+          state.activeRide!.id,
+          seatsToRestore,
+        );
+      }
+
+      final updatedList = state.rideBookings
+          .map((b) =>
+              b.id == bookingId ? b.copyWith(status: BookingStatus.rejected) : b)
+          .toList();
+      state = state.copyWith(
+        availableSeats: wasAccepted
+            ? state.availableSeats + seatsToRestore
+            : state.availableSeats,
+        rideBookings: updatedList,
+      );
+      await _loadBookings();
+    } catch (e) {
+      state = state.copyWith(errorMessage: 'Could not decline booking: $e');
+    }
+  }
+
+  Future<void> _updateLocalBookingStatus(
+    String bookingId,
+    String status, {
+    bool? otpVerified,
+  }) async {
+    final local = await _storage.loadLocalBookings();
+    final idx = local.indexWhere((b) => b.id == bookingId);
+    if (idx < 0) return;
+    await _storage.saveLocalBooking(
+      local[idx].copyWith(
+        status: status,
+        otpVerified: otpVerified,
+        acceptedAt: status == 'accepted' ? DateTime.now() : null,
+      ),
     );
-    _loadBookings();
   }
 
   Future<void> _loadBookings() async {
     if (state.activeRide == null) return;
-    final rawBookings = await _db.getBookingsByRide(state.activeRide!.id);
-    // Map to domain Booking list
-    final bookings = rawBookings
-        .map<Booking>((b) => b.toDomain())
-        .toList();
-    state = state.copyWith(rideBookings: bookings);
+    final rideId = state.activeRide!.id;
+    final byId = <String, Booking>{};
+    try {
+      final rawBookings = await _db.getBookingsByRide(rideId);
+      for (final b in rawBookings) {
+        final entity = b.toDomain();
+        byId[entity.id] = entity;
+      }
+    } catch (_) {}
+
+    final localBookings = await _storage.loadLocalBookings();
+    for (final b in localBookings.where((b) => b.rideId == rideId)) {
+      byId.putIfAbsent(b.id, () => b.toDomain());
+    }
+    state = state.copyWith(rideBookings: byId.values.toList());
   }
 
   // ── Verify OTP ─────────────────────────────────────────────
   Future<Map<String, dynamic>> verifyOtp(
       String bookingId, String otp) async {
-    return await _db.verifyOtpAndStart(
-      bookingId: bookingId,
-      otp: otp,
-    );
+    if (!bookingId.startsWith('local_')) {
+      try {
+        return await _db.verifyOtpAndStart(
+          bookingId: bookingId,
+          otp: otp,
+        );
+      } catch (_) {}
+    }
+
+    final local = await _storage.loadLocalBookings();
+    final idx = local.indexWhere((b) => b.id == bookingId);
+    if (idx >= 0) {
+      final b = local[idx];
+      if (b.otp == otp) {
+        await _updateLocalBookingStatus(
+          bookingId,
+          'in_progress',
+          otpVerified: true,
+        );
+        await _loadBookings();
+        return {'success': true, 'booking_id': bookingId};
+      }
+      return {'success': false, 'message': 'Invalid OTP code'};
+    }
+
+    final memMatch = state.rideBookings.where((b) => b.id == bookingId).toList();
+    if (memMatch.isNotEmpty && memMatch.first.otpCode == otp) {
+      final updatedList = state.rideBookings
+          .map((b) => b.id == bookingId
+              ? b.copyWith(otpVerified: true, status: BookingStatus.inProgress)
+              : b)
+          .toList();
+      state = state.copyWith(rideBookings: updatedList);
+      return {'success': true, 'booking_id': bookingId};
+    }
+
+    return {'success': false, 'message': 'Invalid OTP code'};
   }
 
   // ── Check if driver is near pickup ─────────────────────────
   Future<bool> checkProximityToPickup(LatLng pickupLocation) async {
-    final result = await _db.checkDriverProximity(
+    return await _db.checkDriverProximity(
       rideId: state.activeRide?.id ?? '',
       lat: pickupLocation.latitude,
       lng: pickupLocation.longitude,
     );
-    return result ?? false;
   }
 
   // ── Start active ride ──────────────────────────────────────
@@ -388,7 +526,7 @@ class DriverNotifier extends StateNotifier<DriverState> {
   void _startDeviationCheck() {
     _deviationCheckTimer?.cancel();
     _deviationCheckTimer = Timer.periodic(const Duration(seconds: 10), (timer) async {
-      if (state.activeRide == null) return;
+      if (state.activeRide == null || !state.isOnRide) return;
       final currentLoc = _getCurrentLocation();
       if (currentLoc == null) return;
 
@@ -401,29 +539,7 @@ class DriverNotifier extends StateNotifier<DriverState> {
       );
 
       if (!isNear) {
-        // Driver deviated more than 500m!
-        try {
-          final destLatLng = LatLng(
-            state.activeRide!.destination.latitude,
-            state.activeRide!.destination.longitude,
-          );
-          final newRoutes = await _maps.getRouteOptions(
-            origin: currentLoc,
-            destination: destLatLng,
-          );
-          if (newRoutes.isNotEmpty) {
-            final bestRoute = newRoutes.first;
-            // Update the DB
-            await _db.client.from('rides').update({
-              'route_polyline': bestRoute.encodedPolyline,
-            }).eq('id', state.activeRide!.id);
-            // Update local state
-            final updatedRide = state.activeRide!.copyWith(routePolyline: bestRoute.encodedPolyline);
-            state = state.copyWith(activeRide: updatedRide, selectedRoute: bestRoute);
-          }
-        } catch (e) {
-          // Silent fail on deviation check
-        }
+        onDeviationDetected?.call();
       }
     });
   }
@@ -431,7 +547,10 @@ class DriverNotifier extends StateNotifier<DriverState> {
   // ── End ride ──────────────────────────────────────────────
   Future<void> endRide() async {
     if (state.activeRide == null) return;
-    await _db.updateRideStatus(rideId: state.activeRide!.id, status: 'completed');
+    try {
+      await _db.updateRideStatus(
+          rideId: state.activeRide!.id, status: 'completed');
+    } catch (_) {}
     _cleanupSubscriptions();
     state = const DriverState();
   }
@@ -463,7 +582,14 @@ final driverProvider =
     StateNotifierProvider<DriverNotifier, DriverState>((ref) {
   final maps = ref.watch(mapsServiceProvider);
   final db = ref.watch(supabaseDataSourceProvider);
-  final notifier = DriverNotifier(maps, db, () => ref.read(mapProvider).currentLocation);
+  final storage = ref.watch(localStorageServiceProvider);
+  final notifier = DriverNotifier(
+    maps,
+    db,
+    storage,
+    () => ref.read(mapProvider).currentLocation,
+    () => ref.read(authProvider)?.id ?? db.currentUserId,
+  );
 
   return notifier;
 });

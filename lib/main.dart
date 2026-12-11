@@ -6,6 +6,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'core/constants/app_constants.dart';
 import 'core/constants/app_theme.dart';
+import 'presentation/screens/safety/live_track_public_screen.dart';
 import 'presentation/screens/splash_screen.dart';
 
 void main() async {
@@ -47,11 +48,15 @@ class SathChaloApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final isPublicTrackLink =
+        Uri.base.queryParameters.containsKey('track');
     return MaterialApp(
       title: 'SathChalo',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.darkTheme,
-      home: const SplashScreen(),
+      home: isPublicTrackLink
+          ? LiveTrackPublicScreen.fromUri(Uri.base)
+          : const SplashScreen(),
     );
   }
 }

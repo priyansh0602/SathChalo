@@ -2,14 +2,19 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/constants/app_theme.dart';
+import '../../../data/datasources/supabase_datasource.dart';
 import '../../../data/models/profile_model.dart';
 import '../../../presentation/providers/app_providers.dart';
+import '../../../presentation/providers/safety_provider.dart';
+import '../../widgets/map_widget.dart';
 import '../../widgets/radar_search_animation.dart';
 import '../../widgets/driver_card_horizontal.dart';
 import '../../widgets/rating_dialog.dart';
+import '../../widgets/safety_panel.dart';
 import '../home/home_screen.dart';
 
 class RideResultsSheet extends ConsumerStatefulWidget {
@@ -21,7 +26,7 @@ class RideResultsSheet extends ConsumerStatefulWidget {
 
 class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
     with TickerProviderStateMixin {
-  GoogleMapController? _mapCtrl;
+  AppMapController? _mapCtrl;
   final _sheetCtrl = DraggableScrollableController();
 
   // ETA cache: rideId -> {duration, distance}
@@ -34,8 +39,10 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
   bool _isRequesting = false;
 
   // Realtime
-  StreamSubscription? _bookingSub;
-  StreamSubscription? _locationSub;
+  SupabaseDataSource? _db;
+  RealtimeChannel? _newRidesChannel;
+  RealtimeChannel? _bookingChannel;
+  RealtimeChannel? _locationChannel;
 
   // Driver live location for map
   LatLng? _driverLivePos;
@@ -47,13 +54,15 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
   @override
   void initState() {
     super.initState();
+    _db = ref.read(supabaseDataSourceProvider);
     WidgetsBinding.instance.addPostFrameCallback((_) => _startSearch());
   }
 
   @override
   void dispose() {
-    _bookingSub?.cancel();
-    _locationSub?.cancel();
+    if (_newRidesChannel != null) _db?.removeChannel(_newRidesChannel!);
+    if (_bookingChannel != null) _db?.removeChannel(_bookingChannel!);
+    if (_locationChannel != null) _db?.removeChannel(_locationChannel!);
     super.dispose();
   }
 
@@ -65,6 +74,7 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
     setState(() => _phase = _ScreenPhase.searching);
 
     final search = ref.read(searchProvider);
+    final profile = ref.read(authProvider);
     if (!search.isComplete) return;
 
     await ref.read(rideResultsProvider.notifier).searchRides(
@@ -72,6 +82,11 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
           dropoff: search.dropoffLatLng!,
           vehicleType: search.vehicleType,
           seatsNeeded: search.seatsNeeded,
+          requestedTime: search.requestedTime,
+          communityDomain: profile?.communityDomain,
+          trustedCircleOnly: profile?.trustedCircleOnly ?? false,
+          womenOnly: search.womenOnlyMode,
+          requesterIsFemale: profile?.isFemaleVerified ?? false,
         );
 
     final results = ref.read(rideResultsProvider);
@@ -93,8 +108,13 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
     final maps = ref.read(mapsServiceProvider);
     final search = ref.read(searchProvider);
 
-    db.subscribeToNewRides(onNewRide: (newRide) {
+    if (_newRidesChannel != null) db.removeChannel(_newRidesChannel!);
+    _newRidesChannel = db.subscribeToNewRides(onNewRide: (newRide) {
       if (!mounted) return;
+      final isFemale = ref.read(authProvider)?.isFemaleVerified ?? false;
+      if (search.womenOnlyMode && !isFemale) return;
+      if (search.womenOnlyMode && !newRide.isWomenOnly) return;
+      if (newRide.isWomenOnly && !isFemale) return;
       // Check if this new ride passes near both pickup and dropoff
       if (newRide.routePolyline.isEmpty) return;
       final polyPoints = maps.decodePolyline(newRide.routePolyline);
@@ -147,9 +167,7 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
     }
 
     if (points.length >= 2) {
-      final maps = ref.read(mapsServiceProvider);
-      final bounds = maps.boundsFromLatLngList(points);
-      _mapCtrl!.animateCamera(CameraUpdate.newLatLngBounds(bounds, 60));
+      _mapCtrl!.fitPoints(points, padding: 60);
     }
   }
 
@@ -204,7 +222,8 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
 
   void _subscribeToBookingUpdates(String passengerId) {
     final db = ref.read(supabaseDataSourceProvider);
-    db.subscribeToPassengerBooking(
+    if (_bookingChannel != null) db.removeChannel(_bookingChannel!);
+    _bookingChannel = db.subscribeToPassengerBooking(
       passengerId: passengerId,
       onUpdate: (booking) {
         if (!mounted) return;
@@ -216,7 +235,9 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
           _watchDriverLocation(_selectedRide!.driverId);
         } else if (booking.status == 'in_progress') {
           setState(() => _phase = _ScreenPhase.rideInProgress);
+          _activatePassengerSafety();
         } else if (booking.status == 'completed') {
+          ref.read(safetyProvider.notifier).confirmReachedSafely();
           _showRatingDialog();
         } else if (booking.status == 'rejected') {
           setState(() => _phase = _ScreenPhase.results);
@@ -234,7 +255,8 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
     final db = ref.read(supabaseDataSourceProvider);
     final maps = ref.read(mapsServiceProvider);
 
-    db.subscribeToDriverLocation(
+    if (_locationChannel != null) db.removeChannel(_locationChannel!);
+    _locationChannel = db.subscribeToDriverLocation(
       driverId: driverId,
       onUpdate: (loc) {
         if (!mounted) return;
@@ -254,14 +276,35 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
           _driverBearing = loc.bearing ?? 0;
         });
 
-        // Animate camera to track driver
-        _mapCtrl?.animateCamera(
-          CameraUpdate.newCameraPosition(
-            CameraPosition(target: newPos, zoom: 16, bearing: _driverBearing),
-          ),
-        );
+        // Move camera to track driver
+        try {
+          _mapCtrl?.move(newPos, 16);
+        } catch (_) {}
       },
     );
+  }
+
+  void _activatePassengerSafety({bool checklistDone = false}) {
+    final safety = ref.read(safetyProvider);
+    if (safety.isTripActive) return;
+    final profile = ref.read(authProvider);
+    final ride = _selectedRide;
+    final search = ref.read(searchProvider);
+    if (ride == null) return;
+    ref.read(safetyProvider.notifier).startSafeTrip(
+          rideId: ride.id,
+          routeLabel: '${search.pickupAddress} → ${search.dropoffAddress}',
+          vehicleLabel:
+              '${ride.driver?.vehicleNumber ?? ''} ${ride.driver?.vehicleModel ?? ''}'
+                  .trim(),
+          partnerLabel: ride.driver?.fullName ?? 'Driver',
+          communityLabel:
+              ride.driver?.institutionName ?? profile?.institutionName ?? 'Verified Community',
+          contacts: profile?.trustedContacts ?? const [],
+          initialLat: search.pickupLatLng?.latitude,
+          initialLng: search.pickupLatLng?.longitude,
+          checklistAlreadyCompleted: checklistDone,
+        );
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -270,6 +313,9 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
 
   void _showRatingDialog() {
     final driver = _selectedRide?.driver;
+    final ride = _selectedRide;
+    final search = ref.read(searchProvider);
+    final profile = ref.read(authProvider);
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -277,9 +323,45 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
         partnerName: driver?.fullName ?? 'Driver',
         partnerInitials: driver?.initials,
         isDriver: true,
-        onSubmit: (rating, feedback) {
-          // TODO: Save rating to Supabase
-          _navigateHome();
+        onSubmit: (rating, feedback) async {
+          if (profile != null && ride != null) {
+            final maps = ref.read(mapsServiceProvider);
+            final distKm = search.pickupLatLng != null &&
+                    search.dropoffLatLng != null
+                ? maps.calculateDistance(
+                        search.pickupLatLng!, search.dropoffLatLng!) /
+                    1000.0
+                : 6.0;
+            final fuelSaved = ((ride.pricePerSeat ?? 25) > 0
+                ? (distKm * 7 - (ride.pricePerSeat ?? 25)).clamp(15, 200)
+                : distKm * 6);
+            await ref.read(localStorageServiceProvider).addRideHistoryEntry(
+                  userId: profile.id,
+                  role: 'passenger',
+                  originAddress: search.pickupAddress.isNotEmpty
+                      ? search.pickupAddress
+                      : ride.originAddress,
+                  destinationAddress: search.dropoffAddress.isNotEmpty
+                      ? search.dropoffAddress
+                      : ride.destinationAddress,
+                  distanceKm: distKm,
+                  fuelSavedInr: fuelSaved.toDouble(),
+                  partnerName: driver?.fullName ?? 'Driver',
+                  ratingGiven: rating > 0 ? rating : null,
+                  feedback: feedback,
+                  institutionName: profile.institutionName,
+                );
+            if (rating > 0) {
+              await ref.read(supabaseDataSourceProvider).submitRating(
+                    rideId: ride.id,
+                    raterId: profile.id,
+                    rateeId: ride.driverId,
+                    rating: rating,
+                    feedback: feedback,
+                  );
+            }
+          }
+          if (mounted) _navigateHome();
         },
       ),
     );
@@ -311,27 +393,21 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
   Widget build(BuildContext context) {
     final search = ref.watch(searchProvider);
     final results = ref.watch(rideResultsProvider);
+    final userLoc = ref.watch(currentLatLngProvider);
 
     return Scaffold(
       body: Stack(
         children: [
           // ─── Google Map ──────────────────────────────────────────────────
-          GoogleMap(
-            initialCameraPosition: CameraPosition(
-              target: search.pickupLatLng ??
-                  const LatLng(AppConstants.defaultLat, AppConstants.defaultLng),
-              zoom: 13,
-            ),
-            myLocationEnabled: true,
-            myLocationButtonEnabled: false,
-            zoomControlsEnabled: false,
-            mapToolbarEnabled: false,
-            compassEnabled: false,
+          MapWidget(
+            initialPosition: search.pickupLatLng ??
+                const LatLng(AppConstants.defaultLat, AppConstants.defaultLng),
+            zoom: 13,
+            userLocation: userLoc,
             markers: _buildMarkers(search, results),
             polylines: _buildPolylines(search),
             onMapCreated: (ctrl) {
               _mapCtrl = ctrl;
-              ctrl.setMapStyle(AppTheme.mapStyle);
             },
           ),
 
@@ -358,40 +434,37 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
   }
 
   // ── Map Markers ──────────────────────────────────────────────────────────
-  Set<Marker> _buildMarkers(SearchState search, RideResultsState results) {
-    final markers = <Marker>{};
+  List<MapPinData> _buildMarkers(SearchState search, RideResultsState results) {
+    final markers = <MapPinData>[];
 
     // Pickup
     if (search.pickupLatLng != null) {
-      markers.add(Marker(
-        markerId: const MarkerId('pickup'),
-        position: search.pickupLatLng!,
-        icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueGreen),
-        infoWindow: InfoWindow(title: 'Pickup', snippet: search.pickupAddress),
+      markers.add(MapPinData(
+        id: 'pickup',
+        point: search.pickupLatLng!,
+        hue: MapPinData.hueGreen,
+        title: 'Pickup',
       ));
     }
 
     // Dropoff
     if (search.dropoffLatLng != null) {
-      markers.add(Marker(
-        markerId: const MarkerId('dropoff'),
-        position: search.dropoffLatLng!,
-        icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueRed),
-        infoWindow: InfoWindow(title: 'Dropoff', snippet: search.dropoffAddress),
+      markers.add(MapPinData(
+        id: 'dropoff',
+        point: search.dropoffLatLng!,
+        hue: MapPinData.hueRed,
+        title: 'Dropoff',
       ));
     }
 
     // Driver markers (in results phase)
     if (_phase == _ScreenPhase.results) {
       for (final ride in results.rides) {
-        markers.add(Marker(
-          markerId: MarkerId('driver_${ride.id}'),
-          position: LatLng(ride.originLat, ride.originLng),
-          icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueAzure),
-          infoWindow: InfoWindow(
-            title: ride.driver?.fullName ?? 'Driver',
-            snippet: '${ride.availableSeats} seats • ${ride.departureTimeFormatted}',
-          ),
+        markers.add(MapPinData(
+          id: 'driver_${ride.id}',
+          point: LatLng(ride.originLat, ride.originLng),
+          hue: MapPinData.hueAzure,
+          title: ride.driver?.fullName ?? 'Driver',
         ));
       }
     }
@@ -400,18 +473,12 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
     if (_driverLivePos != null &&
         (_phase == _ScreenPhase.bookingAccepted ||
             _phase == _ScreenPhase.rideInProgress)) {
-      markers.add(Marker(
-        markerId: const MarkerId('live_driver'),
-        position: _driverLivePos!,
+      markers.add(MapPinData(
+        id: 'live_driver',
+        point: _driverLivePos!,
+        hue: MapPinData.hueBlue,
         rotation: _driverBearing,
-        anchor: const Offset(0.5, 0.5),
-        icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueViolet),
-        infoWindow: InfoWindow(
-          title: _selectedRide?.driver?.fullName ?? 'Driver',
-          snippet: _phase == _ScreenPhase.rideInProgress
-              ? 'On the way'
-              : 'Coming to pick you up',
-        ),
+        title: 'Driver Live',
       ));
     }
 
@@ -419,8 +486,8 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
   }
 
   // ── Polylines (pickup segment highlight) ─────────────────────────────────
-  Set<Polyline> _buildPolylines(SearchState search) {
-    final polylines = <Polyline>{};
+  List<MapPolylineData> _buildPolylines(SearchState search) {
+    final polylines = <MapPolylineData>[];
 
     // If we have a selected ride, show its route
     if (_selectedRide != null && _selectedRide!.routePolyline.isNotEmpty) {
@@ -428,14 +495,11 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
       final points = maps.decodePolyline(_selectedRide!.routePolyline);
 
       // Full route (grey)
-      polylines.add(Polyline(
-        polylineId: const PolylineId('full_route'),
+      polylines.add(MapPolylineData(
+        id: 'full_ride_route',
         points: points,
-        color: Colors.grey.shade400,
+        color: Colors.grey.shade500,
         width: 4,
-        jointType: JointType.round,
-        startCap: Cap.roundCap,
-        endCap: Cap.roundCap,
       ));
 
       // Pickup segment highlight (if we have driver live pos and pickup)
@@ -446,14 +510,11 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
           search.pickupLatLng!,
         );
         if (pickupSegment.isNotEmpty) {
-          polylines.add(Polyline(
-            polylineId: const PolylineId('pickup_segment'),
+          polylines.add(MapPolylineData(
+            id: 'pickup_segment',
             points: pickupSegment,
             color: AppTheme.primary,
             width: 6,
-            jointType: JointType.round,
-            startCap: Cap.roundCap,
-            endCap: Cap.roundCap,
           ));
         }
       }
@@ -526,7 +587,7 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
         padding: const EdgeInsets.fromLTRB(24, 28, 24, 40),
         child: RadarSearchAnimation(
           message: 'Scanning for rides...',
-          submessage: 'Looking for drivers within 400m of your route',
+          submessage: 'Matching same direction within 1.5 km • ±15 min',
           onCancel: () => Navigator.pop(context),
         ),
       ),
@@ -768,7 +829,19 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
             SizedBox(
               width: double.infinity,
               child: OutlinedButton(
-                onPressed: () => ref.read(passengerBookingProvider.notifier).cancelBooking(),
+                onPressed: () async {
+                  final ok = await ref
+                      .read(passengerBookingProvider.notifier)
+                      .cancelBooking();
+                  if (!mounted) return;
+                  if (ok) {
+                    setState(() {
+                      _activeBooking = null;
+                      _phase = _ScreenPhase.results;
+                    });
+                    _showSnack('Request cancelled');
+                  }
+                },
                 style: OutlinedButton.styleFrom(
                   minimumSize: const Size(0, 48),
                   side: const BorderSide(color: AppTheme.divider),
@@ -895,11 +968,58 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
               'Show this code to your driver when they arrive',
               style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
             ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              height: 48,
+              child: ElevatedButton.icon(
+                onPressed: () async {
+                  final profile = ref.read(authProvider);
+                  final driver = _selectedRide?.driver;
+                  final ok = await showSafeRideChecklistDialog(
+                    context: context,
+                    vehicleLabel:
+                        '${driver?.vehicleNumber ?? ''} ${driver?.vehicleModel ?? ''}'
+                            .trim(),
+                    partnerLabel: driver?.fullName ?? 'Driver',
+                    communityLabel: driver?.institutionName ??
+                        profile?.institutionName ??
+                        'Verified Community',
+                    contacts: profile?.trustedContacts ?? const [],
+                  );
+                  if (ok && mounted) {
+                    _activatePassengerSafety(checklistDone: true);
+                    setState(() => _phase = _ScreenPhase.rideInProgress);
+                  }
+                },
+                icon: const Icon(Icons.verified_user_rounded, size: 18),
+                label: const Text('Complete Safe Ride Checklist',
+                    style: TextStyle(fontWeight: FontWeight.w800)),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.accentGreen,
+                  foregroundColor: Colors.black,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12)),
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
             SizedBox(
               width: double.infinity,
               child: OutlinedButton(
-                onPressed: () => ref.read(passengerBookingProvider.notifier).cancelBooking(),
+                onPressed: () async {
+                  final ok = await ref
+                      .read(passengerBookingProvider.notifier)
+                      .cancelBooking();
+                  if (!mounted) return;
+                  if (ok) {
+                    setState(() {
+                      _activeBooking = null;
+                      _phase = _ScreenPhase.results;
+                    });
+                    _showSnack('Ride cancelled');
+                  }
+                },
                 style: OutlinedButton.styleFrom(
                   minimumSize: const Size(0, 48),
                   side: const BorderSide(color: AppTheme.divider),
@@ -995,7 +1115,7 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
               ],
             ),
             if (_nearDestination) ...[
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(12),
@@ -1021,6 +1141,13 @@ class _RideResultsSheetState extends ConsumerState<RideResultsSheet>
                 ),
               ),
             ],
+            const SizedBox(height: 12),
+            SafetyPanel(
+              onReachedSafely: () {
+                _showSnack('Safe arrival confirmed! Live link expired.');
+                _showRatingDialog();
+              },
+            ),
           ],
         ),
       ),

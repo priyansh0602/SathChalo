@@ -142,7 +142,7 @@ class BookingRequestCard extends StatelessWidget {
                   style: OutlinedButton.styleFrom(
                     foregroundColor: AppTheme.errorRed,
                     side: const BorderSide(color: AppTheme.errorRed),
-                    minimumSize: const Size(0, 38),
+                    minimumSize: const Size(0, 46),
                     shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(10)),
                     padding: EdgeInsets.zero,
@@ -160,7 +160,7 @@ class BookingRequestCard extends StatelessWidget {
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppTheme.accentGreen,
                     foregroundColor: Colors.black,
-                    minimumSize: const Size(0, 38),
+                    minimumSize: const Size(0, 46),
                     shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(10)),
                     padding: EdgeInsets.zero,

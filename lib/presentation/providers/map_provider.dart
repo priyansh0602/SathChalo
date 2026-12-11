@@ -1,30 +1,28 @@
 // lib/presentation/providers/map_provider.dart
 import 'dart:async';
-import 'dart:ui' as ui;
-import 'package:geolocator/geolocator.dart';
 import 'package:flutter/material.dart';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:latlong2/latlong.dart';
 
-import 'package:google_maps_flutter/google_maps_flutter.dart';
 import '../../core/constants/app_constants.dart';
 import '../../core/constants/app_theme.dart';
 import '../../data/datasources/maps_service.dart';
 import '../../data/datasources/supabase_datasource.dart';
-import '../../data/models/map_models.dart';
-import '../../domain/entities/ride.dart';
 import '../../domain/entities/live_location.dart';
+import '../../domain/entities/ride.dart';
+import '../widgets/map_widget.dart';
 import 'app_providers.dart';
 
 // ── Map State ─────────────────────────────────────────────────
 class MapState {
   final LatLng? currentLocation;
   final bool isLoading;
-  final Set<Marker> markers;
-  final Set<Polyline> polylines;
-  final Set<Circle> circles;
+  final List<MapPinData> markers;
+  final List<MapPolylineData> polylines;
+  final List<MapCircleData> circles;
   final String? errorMessage;
-  final GoogleMapController? mapController;
+  final AppMapController? mapController;
 
   final String? lastMapError;
   final bool isMapReady;
@@ -32,9 +30,9 @@ class MapState {
   const MapState({
     this.currentLocation,
     this.isLoading = false,
-    this.markers = const {},
-    this.polylines = const {},
-    this.circles = const {},
+    this.markers = const [],
+    this.polylines = const [],
+    this.circles = const [],
     this.errorMessage,
     this.mapController,
     this.lastMapError,
@@ -44,11 +42,11 @@ class MapState {
   MapState copyWith({
     LatLng? currentLocation,
     bool? isLoading,
-    Set<Marker>? markers,
-    Set<Polyline>? polylines,
-    Set<Circle>? circles,
+    List<MapPinData>? markers,
+    List<MapPolylineData>? polylines,
+    List<MapCircleData>? circles,
     String? errorMessage,
-    GoogleMapController? mapController,
+    AppMapController? mapController,
     String? lastMapError,
     bool? isMapReady,
     bool clearError = false,
@@ -72,89 +70,13 @@ class MapNotifier extends StateNotifier<MapState> {
   final MapsService _locationService;
   final SupabaseDataSource _db;
   StreamSubscription<Position>? _locationSub;
-  Timer? _locationUploadTimer;
-  final Map<String, BitmapDescriptor> _markerIcons = {};
 
   MapNotifier(this._locationService, this._db) : super(const MapState()) {
     _init();
   }
 
   Future<void> _init() async {
-    await _loadMarkerIcons();
     await initLocation();
-  }
-
-  // ── Load custom marker icons ───────────────────────────────
-  Future<void> _loadMarkerIcons() async {
-    try {
-      _markerIcons['car'] = await _createCarMarker();
-      _markerIcons['pickup'] = await _createDotMarker(AppTheme.accentGreen);
-      _markerIcons['dropoff'] = await _createDotMarker(AppTheme.errorRed);
-      _markerIcons['user'] = await _createDotMarker(AppTheme.accentBlue);
-    } catch (_) {}
-  }
-
-  Future<BitmapDescriptor> _createCarMarker() async {
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    const size = Size(48, 48);
-
-    // Draw car icon circle
-    final bgPaint = Paint()..color = AppTheme.accentGreen;
-    canvas.drawCircle(
-        Offset(size.width / 2, size.height / 2), 22, bgPaint);
-
-    final textPainter = TextPainter(
-      text: const TextSpan(
-        text: '🚗',
-        style: TextStyle(fontSize: 22),
-      ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    textPainter.paint(
-      canvas,
-      Offset(
-        (size.width - textPainter.width) / 2,
-        (size.height - textPainter.height) / 2,
-      ),
-    );
-
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(
-        size.width.toInt(), size.height.toInt());
-    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-    return BitmapDescriptor.bytes(bytes!.buffer.asUint8List());
-  }
-
-  Future<BitmapDescriptor> _createDotMarker(Color color) async {
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    const size = Size(32, 32);
-
-    // Outer ring
-    final outerPaint = Paint()
-      ..color = color.withOpacity(0.3)
-      ..style = PaintingStyle.fill;
-    canvas.drawCircle(const Offset(16, 16), 14, outerPaint);
-
-    // Inner dot
-    final innerPaint = Paint()
-      ..color = color
-      ..style = PaintingStyle.fill;
-    canvas.drawCircle(const Offset(16, 16), 8, innerPaint);
-
-    // White border
-    final borderPaint = Paint()
-      ..color = Colors.white
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2;
-    canvas.drawCircle(const Offset(16, 16), 8, borderPaint);
-
-    final picture = recorder.endRecording();
-    final image =
-        await picture.toImage(size.width.toInt(), size.height.toInt());
-    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-    return BitmapDescriptor.bytes(bytes!.buffer.asUint8List());
   }
 
   // ── Initialize location ────────────────────────────────────
@@ -169,30 +91,24 @@ class MapNotifier extends StateNotifier<MapState> {
       );
       _animateToLocation(latLng);
     } else {
-      // Default to Delhi if location unavailable
-      const delhi = LatLng(28.6139, 77.2090);
+      const delhi = LatLng(AppConstants.defaultLat, AppConstants.defaultLng);
       state = state.copyWith(currentLocation: delhi, isLoading: false);
     }
   }
 
   // ── Set map controller ─────────────────────────────────────
-  Future<void> setMapController(GoogleMapController controller) async {
-    state = state.copyWith(mapController: controller);
-    // Give Mali/Android driver time to acquire surface buffer
-    await Future.delayed(const Duration(milliseconds: 200));
-    state = state.copyWith(isMapReady: true);
-    
+  void setMapController(AppMapController controller) {
+    state = state.copyWith(mapController: controller, isMapReady: true);
     if (state.currentLocation != null) {
       _animateToLocation(state.currentLocation!);
     }
   }
 
   void _animateToLocation(LatLng location, {double zoom = 15}) {
-    state.mapController?.animateCamera(
-      CameraUpdate.newCameraPosition(
-        CameraPosition(target: location, zoom: zoom),
-      ),
-    );
+    if (!state.isMapReady) return;
+    try {
+      state.mapController?.move(location, zoom);
+    } catch (_) {}
   }
 
   void showActiveRide(Ride ride) {
@@ -216,121 +132,104 @@ class MapNotifier extends StateNotifier<MapState> {
     Color color = AppTheme.accentGreen,
     bool showCorridor = false,
   }) {
-    final newPolylines = <Polyline>{};
-    final newMarkers = <Marker>{};
-    final newCircles = <Circle>{};
+    final newPolylines = <MapPolylineData>[
+      MapPolylineData(
+        id: routeId,
+        points: points,
+        color: color,
+        width: 5,
+      ),
+    ];
 
-    // Main route polyline
-    newPolylines.add(Polyline(
-      polylineId: PolylineId(routeId),
-      points: points,
-      color: color,
-      width: 5,
-      startCap: Cap.roundCap,
-      endCap: Cap.roundCap,
-      jointType: JointType.round,
-    ));
+    final newMarkers = <MapPinData>[
+      MapPinData(
+        id: 'pickup',
+        point: pickup,
+        hue: MapPinData.hueGreen,
+        title: 'Pickup',
+      ),
+      MapPinData(
+        id: 'dropoff',
+        point: dropoff,
+        hue: MapPinData.hueRed,
+        title: 'Dropoff',
+      ),
+    ];
 
-    // Pickup marker
-    newMarkers.add(Marker(
-      markerId: const MarkerId('pickup'),
-      position: pickup,
-      icon: _markerIcons['pickup'] ??
-          BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueGreen),
-      infoWindow: const InfoWindow(title: 'Pickup'),
-    ));
-
-    // Dropoff marker
-    newMarkers.add(Marker(
-      markerId: const MarkerId('dropoff'),
-      position: dropoff,
-      icon: _markerIcons['dropoff'] ??
-          BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueRed),
-      infoWindow: const InfoWindow(title: 'Drop-off'),
-    ));
-
-    // 400m corridor circles at key points (visual indicator)
-    if (showCorridor) {
-      for (int i = 0; i < points.length; i += points.length ~/ 10 + 1) {
-        newCircles.add(Circle(
-          circleId: CircleId('corridor_$i'),
+    final newCircles = <MapCircleData>[];
+    if (showCorridor && points.isNotEmpty) {
+      final step = (points.length ~/ 10) + 1;
+      for (int i = 0; i < points.length; i += step) {
+        newCircles.add(MapCircleData(
+          id: 'corridor_$i',
           center: points[i],
-          radius: AppConstants.matchRadiusMeters.toDouble(),
-          fillColor: AppTheme.accentGreen.withOpacity(0.05),
-          strokeColor: AppTheme.accentGreen.withOpacity(0.2),
+          radiusMeters: AppConstants.matchRadiusMeters,
+          fillColor: AppTheme.accentGreen.withValues(alpha: 0.06),
+          strokeColor: AppTheme.accentGreen.withValues(alpha: 0.22),
           strokeWidth: 1,
         ));
       }
     }
 
+    final preserved = state.markers
+        .where((m) => m.id != 'pickup' && m.id != 'dropoff')
+        .toList();
+
     state = state.copyWith(
       polylines: newPolylines,
-      markers: {...state.markers, ...newMarkers},
+      markers: [...preserved, ...newMarkers],
       circles: newCircles,
     );
 
-    // Fit camera to route
     if (!state.isMapReady) return;
     final allPoints = [...points, pickup, dropoff];
-    final bounds = _boundsFromPoints(allPoints);
-    state.mapController?.animateCamera(
-      CameraUpdate.newLatLngBounds(bounds, 80),
-    );
+    state.mapController?.fitPoints(allPoints, padding: 64);
   }
 
   // ── Show matching drivers on map ───────────────────────────
   void showDriverMarkers(List<Ride> rides) {
     final driverMarkers = rides.map((ride) {
-      return Marker(
-        markerId: MarkerId('driver_${ride.id}'),
-        position: ride.origin,
-        icon: _markerIcons['car'] ??
-            BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueGreen),
-        infoWindow: InfoWindow(
-          title: ride.driverName,
-          snippet:
-              '${ride.availableSeats} seats • ${ride.priceDisplay}',
-        ),
+      return MapPinData(
+        id: 'driver_${ride.id}',
+        point: ride.origin,
+        hue: MapPinData.hueAzure,
+        title: ride.driverName,
       );
-    }).toSet();
+    }).toList();
 
-    // Preserve pickup/dropoff markers
     final existing = state.markers
-        .where((m) =>
-            m.markerId.value == 'pickup' ||
-            m.markerId.value == 'dropoff')
-        .toSet();
+        .where((m) => m.id == 'pickup' || m.id == 'dropoff')
+        .toList();
 
-    state = state.copyWith(markers: {...existing, ...driverMarkers});
+    state = state.copyWith(markers: [...existing, ...driverMarkers]);
   }
 
-  // ── Live car marker update (smooth animation) ─────────────
+  // ── Live car marker update ────────────────────────────────
   void updateDriverLocation(String driverId, LiveLocation location) {
-    final markerId = MarkerId('live_driver_$driverId');
-    final newMarker = Marker(
-      markerId: markerId,
-      position: location.latLng,
+    final markerId = 'live_driver_$driverId';
+    final newMarker = MapPinData(
+      id: markerId,
+      point: location.latLng,
+      hue: MapPinData.hueGreen,
       rotation: location.heading,
-      flat: true,
-      icon: _markerIcons['car'] ??
-          BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueGreen),
-      anchor: const Offset(0.5, 0.5),
+      title: 'Driver',
     );
 
-    final updated = state.markers
-        .where((m) => m.markerId.value != markerId.value)
-        .toSet();
-    updated.add(newMarker);
+    final updated = state.markers.where((m) => m.id != markerId).toList()
+      ..add(newMarker);
     state = state.copyWith(markers: updated);
   }
 
   // ── Start live location upload (driver) ───────────────────
-  void startLocationUpload(String? rideId) {
+  void startLocationUpload(String? rideId, {String? driverId}) {
     _locationService.requestLocationPermission();
+    _locationSub?.cancel();
     _locationSub = _locationService.getLocationStream().listen((pos) async {
+      final activeDriverId = driverId ?? _db.currentUserId;
+      if (activeDriverId == null) return;
       try {
         await _db.upsertLiveLocation(
-          driverId: _db.currentUserId!,
+          driverId: activeDriverId,
           latitude: pos.latitude,
           longitude: pos.longitude,
           bearing: pos.heading,
@@ -350,40 +249,22 @@ class MapNotifier extends StateNotifier<MapState> {
   // ── Clear map ─────────────────────────────────────────────
   void clearMap() {
     state = state.copyWith(
-      markers: const {},
-      polylines: const {},
-      circles: const {},
+      markers: const [],
+      polylines: const [],
+      circles: const [],
     );
   }
 
   void addUserLocationMarker(LatLng location) {
-    final marker = Marker(
-      markerId: const MarkerId('user_location'),
-      position: location,
-      icon: _markerIcons['user'] ??
-          BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueBlue),
-      infoWindow: const InfoWindow(title: 'You are here'),
+    final marker = MapPinData(
+      id: 'user_location',
+      point: location,
+      hue: MapPinData.hueBlue,
+      title: 'You',
     );
-    state = state.copyWith(
-      markers: {...state.markers, marker},
-    );
-  }
-
-  LatLngBounds _boundsFromPoints(List<LatLng> points) {
-    double south = points.first.latitude;
-    double north = points.first.latitude;
-    double west = points.first.longitude;
-    double east = points.first.longitude;
-    for (final p in points) {
-      if (p.latitude < south) south = p.latitude;
-      if (p.latitude > north) north = p.latitude;
-      if (p.longitude < west) west = p.longitude;
-      if (p.longitude > east) east = p.longitude;
-    }
-    return LatLngBounds(
-      southwest: LatLng(south, west),
-      northeast: LatLng(north, east),
-    );
+    final updated = state.markers.where((m) => m.id != 'user_location').toList()
+      ..add(marker);
+    state = state.copyWith(markers: updated);
   }
 
   @override

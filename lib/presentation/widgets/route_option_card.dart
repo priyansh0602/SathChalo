@@ -1,7 +1,6 @@
 // lib/presentation/widgets/route_option_card.dart
 import 'package:flutter/material.dart';
 import '../../core/constants/app_theme.dart';
-import '../../data/models/profile_model.dart';
 import '../../data/models/map_models.dart';
 
 class RouteOptionCard extends StatelessWidget {

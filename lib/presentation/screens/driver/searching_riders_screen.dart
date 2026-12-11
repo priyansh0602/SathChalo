@@ -32,7 +32,6 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
 
   int _dotCount = 1;
   Timer? _dotTimer;
-  bool _synced = false;
 
   @override
   void initState() {
@@ -71,11 +70,8 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
 
       // Also prepare the map provider for when dashboard opens
       ref.read(mapProvider.notifier).showActiveRide(rideWithDriver.toEntity());
-
-      setState(() => _synced = true);
     } catch (e) {
       debugPrint('SearchingRidersScreen syncRide error: $e');
-      setState(() => _synced = true); // Still allow UI to show
     }
 
     // Start fade-in
@@ -159,7 +155,7 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Passengers within 400m of your route can join',
+                  'Community members within 1.5 km of your route can join',
                   style: TextStyle(
                     color: Colors.white.withValues(alpha: 0.4),
                     fontSize: 13,

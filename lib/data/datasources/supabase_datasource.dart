@@ -1,13 +1,15 @@
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/profile_model.dart';
-import '../models/map_models.dart'; // Added for RideModel and other types
 import '../../core/constants/app_constants.dart';
-import 'maps_service.dart'; // Added for polyline decoding in createRide
+import 'maps_service.dart';
 
 class SupabaseDataSource {
-  final SupabaseClient _client;
+  final SupabaseClient? _overrideClient;
 
-  SupabaseDataSource() : _client = Supabase.instance.client;
+  SupabaseDataSource([this._overrideClient]);
+
+  SupabaseClient get _client => _overrideClient ?? Supabase.instance.client;
 
   SupabaseClient get client => _client;
 
@@ -26,7 +28,7 @@ class SupabaseDataSource {
           .eq('driver_id', driverId)
           .inFilter('status', const ['pending', 'active']);
     } catch (e) {
-      print('Warning: Failed to cancel old rides: $e');
+      debugPrint('Warning: Failed to cancel old rides: $e');
     }
   }
 
@@ -72,17 +74,79 @@ class SupabaseDataSource {
     );
   }
 
+  Future<ProfileModel> getOrCreateProfileWithCommunity({
+    required String name,
+    required String phone,
+    required String institutionName,
+    String? institutionEmail,
+    String? institutionId,
+    required String communityDomain,
+    List<String> circleTags = const [],
+    List<TrustedContact> trustedContacts = const [],
+  }) async {
+    final digits = phone.replaceAll(RegExp(r'\D'), '').padLeft(12, '0');
+    final mockId =
+        '00000000-0000-4000-8000-${digits.substring(digits.length - 12)}';
+
+    try {
+      final data = await _client.from(AppConstants.profilesTable).upsert({
+        'id': mockId,
+        'full_name': name,
+        'phone': phone,
+        'gender': 'Female',
+        'is_aadhaar_verified': true,
+        'updated_at': DateTime.now().toIso8601String(),
+      }, onConflict: 'id').select().single();
+
+      return ProfileModel.fromJson(data).copyWith(
+        institutionName: institutionName,
+        institutionEmail: institutionEmail,
+        institutionId: institutionId,
+        communityDomain: communityDomain,
+        isInstitutionVerified: true,
+        isWomenVerified: true,
+        trustedCircleOnly: true,
+        circleTags: circleTags,
+        trustedContacts: trustedContacts,
+      );
+    } catch (e) {
+      debugPrint('Supabase upsert failed: $e. Returning offline community profile.');
+      return ProfileModel(
+        id: mockId,
+        fullName: name,
+        phone: phone,
+        gender: 'Female',
+        isAadhaarVerified: true,
+        institutionName: institutionName,
+        institutionEmail: institutionEmail,
+        institutionId: institutionId,
+        communityDomain: communityDomain,
+        isInstitutionVerified: true,
+        isWomenVerified: true,
+        trustedCircleOnly: true,
+        circleTags: circleTags,
+        trustedContacts: trustedContacts,
+        isDriver: false,
+        rating: 5.0,
+        totalRides: 0,
+        createdAt: DateTime.now(),
+      );
+    }
+  }
+
   Future<ProfileModel?> getOrCreateProfileWithAadhaar({
     required String name,
     required String phone,
     required String gender,
     required String dob,
     required String lastFour,
+    List<TrustedContact> trustedContacts = const [],
   }) async {
-    // Generate a valid UUID-formatted ID based on the phone number
+    // Generate a valid UUID-formatted ID based on the Aadhaar-linked mobile number
     final digits = phone.replaceAll(RegExp(r'\D'), '').padLeft(12, '0');
-    final mockId = '00000000-0000-4000-8000-${digits.substring(0, 12).padRight(12, '0')}';
-    
+    final mockId =
+        '00000000-0000-4000-8000-${digits.substring(digits.length - 12)}';
+
     try {
       final data = await _client.from(AppConstants.profilesTable).upsert({
         'id': mockId,
@@ -95,10 +159,13 @@ class SupabaseDataSource {
         'updated_at': DateTime.now().toIso8601String(),
       }, onConflict: 'id').select().single();
 
-      return ProfileModel.fromJson(data);
+      return ProfileModel.fromJson(data).copyWith(
+        trustedContacts: trustedContacts,
+        trustedCircleOnly: false,
+      );
     } catch (e) {
-      // Fallback to mock profile if DB fails (e.g. RLS policies not configured)
-      print('Supabase upsert failed: $e. Returning mock profile.');
+      // Fallback to local profile if offline / DB unavailable
+      debugPrint('Supabase upsert failed: $e. Returning local Aadhaar profile.');
       return ProfileModel(
         id: mockId,
         fullName: name,
@@ -107,6 +174,8 @@ class SupabaseDataSource {
         dob: DateTime.tryParse(dob),
         aadhaarLastFour: lastFour,
         isAadhaarVerified: true,
+        trustedCircleOnly: false,
+        trustedContacts: trustedContacts,
         isDriver: false,
         rating: 5.0,
         totalRides: 0,
@@ -149,7 +218,7 @@ class SupabaseDataSource {
   }) async {
     final updates = <String, dynamic>{};
     if (fullName != null) updates['full_name'] = fullName;
-    if (vehicleNumber != null) updates['vehicle_number'] = vehicleNumber;
+    if (vehicleNumber != null) updates['vehicle_plate'] = vehicleNumber;
     if (vehicleModel != null) updates['vehicle_model'] = vehicleModel;
     if (vehicleColor != null) updates['vehicle_color'] = vehicleColor;
     if (isDriver != null) updates['is_driver'] = isDriver;
@@ -198,18 +267,21 @@ class SupabaseDataSource {
     required DateTime departureTime,
     double? pricePerSeat,
     String vehicleType = 'car',
+    bool isRecurring = false,
+    List<String> recurringDays = const [],
+    String? communityDomain,
+    bool isWomenOnly = false,
     String? notes,
   }) async {
-    // Decode polyline to build GeoJSON geometry (Supabase-friendly)
+    // Decode polyline to build PostGIS EWKT LineString
     final maps = MapsService();
     final points = maps.decodePolyline(routePolyline);
-    Map<String, dynamic>? routeGeom;
-    if (points.isNotEmpty) {
-      routeGeom = {
-        'type': 'LineString',
-        'coordinates': points.map((p) => [p.longitude, p.latitude]).toList(),
-      };
-      print('DEBUG: Creating ride with ${points.length} geometry points');
+    String? routeGeom;
+    if (points.length >= 2) {
+      final coordStr =
+          points.map((p) => '${p.longitude} ${p.latitude}').join(', ');
+      routeGeom = 'SRID=4326;LINESTRING($coordStr)';
+      debugPrint('Creating ride with ${points.length} geometry points');
     }
 
     final data = await _client.from(AppConstants.ridesTable).insert({
@@ -221,13 +293,17 @@ class SupabaseDataSource {
       'destination_lat': destinationLat,
       'destination_lng': destinationLng,
       'route_polyline': routePolyline,
-      'route_geom': routeGeom,
+      if (routeGeom != null) 'route_geom': routeGeom,
       'available_seats': availableSeats,
       'total_seats': availableSeats,
       'departure_time': departureTime.toIso8601String(),
       'status': AppConstants.statusPending,
       'price_per_seat': pricePerSeat,
       'vehicle_type': vehicleType,
+      'is_recurring': isRecurring,
+      'recurring_days': recurringDays,
+      'community_domain': communityDomain,
+      'is_women_only': isWomenOnly,
       'notes': notes,
     }).select().single();
     return RideModel.fromJson(data);
@@ -251,7 +327,7 @@ class SupabaseDataSource {
         .from(AppConstants.ridesTable)
         .select('*, driver:profiles(*)')
         .eq('driver_id', driverId)
-        .inFilter('status', ['pending', 'in_progress'])
+        .inFilter('status', ['pending', 'active', 'in_progress'])
         .order('departure_time', ascending: true);
     return (data as List).map((e) => RideModel.fromJson(e)).toList();
   }
@@ -260,9 +336,11 @@ class SupabaseDataSource {
     required String rideId,
     required String status,
   }) async {
+    final normalizedStatus =
+        status == AppConstants.statusInProgress ? 'active' : status;
     final data = await _client
         .from(AppConstants.ridesTable)
-        .update({'status': status})
+        .update({'status': normalizedStatus})
         .eq('id', rideId)
         .select()
         .single();
@@ -333,7 +411,7 @@ class SupabaseDataSource {
         });
       }).toList();
     } catch (e) {
-      print('findMatchingRides error: $e');
+      debugPrint('findMatchingRides error: $e');
       return [];
     }
   }
@@ -383,7 +461,7 @@ class SupabaseDataSource {
       'dropoff_lat': dropoffLat,
       'dropoff_lng': dropoffLng,
       'status': AppConstants.bookingPending,
-      'otp': otp,
+      'otp_code': otp,
       'otp_verified': false,
       'seats_requested': seatsRequested,
       'vehicle_type': vehicleType,
@@ -392,13 +470,50 @@ class SupabaseDataSource {
     return BookingModel.fromJson(data);
   }
 
+  BookingModel _maskUnacceptedPhones(BookingModel booking) {
+    final isAcceptedOrActive = booking.isAccepted || booking.isInProgress;
+    if (isAcceptedOrActive) return booking;
+    final maskedPassenger = booking.passenger != null
+        ? booking.passenger!.copyWith(phone: maskPhoneNumber(booking.passenger!.phone))
+        : null;
+    final maskedRide = booking.ride != null && booking.ride!.driver != null
+        ? booking.ride!.copyWith(
+            driver: booking.ride!.driver!
+                .copyWith(phone: maskPhoneNumber(booking.ride!.driver!.phone)),
+          )
+        : booking.ride;
+    return BookingModel(
+      id: booking.id,
+      rideId: booking.rideId,
+      passengerId: booking.passengerId,
+      pickupAddress: booking.pickupAddress,
+      dropoffAddress: booking.dropoffAddress,
+      pickupLat: booking.pickupLat,
+      pickupLng: booking.pickupLng,
+      dropoffLat: booking.dropoffLat,
+      dropoffLng: booking.dropoffLng,
+      status: booking.status,
+      otp: booking.otp,
+      otpVerified: booking.otpVerified,
+      seatsRequested: booking.seatsRequested,
+      vehicleType: booking.vehicleType,
+      requestedAt: booking.requestedAt,
+      acceptedAt: booking.acceptedAt,
+      completedAt: booking.completedAt,
+      passenger: maskedPassenger,
+      ride: maskedRide,
+    );
+  }
+
   Future<List<BookingModel>> getBookingsByRide(String rideId) async {
     final data = await _client
         .from(AppConstants.bookingsTable)
         .select('*, passenger:profiles(*)')
         .eq('ride_id', rideId)
         .order('requested_at', ascending: false);
-    return (data as List).map((e) => BookingModel.fromJson(e)).toList();
+    return (data as List)
+        .map((e) => _maskUnacceptedPhones(BookingModel.fromJson(e)))
+        .toList();
   }
 
   Future<List<BookingModel>> getBookingsByPassenger(String passengerId) async {
@@ -407,7 +522,9 @@ class SupabaseDataSource {
         .select('*, ride:rides(*, driver:profiles(*))')
         .eq('passenger_id', passengerId)
         .order('requested_at', ascending: false);
-    return (data as List).map((e) => BookingModel.fromJson(e)).toList();
+    return (data as List)
+        .map((e) => _maskUnacceptedPhones(BookingModel.fromJson(e)))
+        .toList();
   }
 
   Future<BookingModel> updateBookingStatus({
@@ -435,7 +552,7 @@ class SupabaseDataSource {
     try {
       final current = await _client
           .from(AppConstants.bookingsTable)
-          .select('status, otp_verified')
+          .select('status, otp_verified, ride_id, seats_requested')
           .eq('id', bookingId)
           .single();
       final status = current['status'] as String? ?? '';
@@ -453,6 +570,11 @@ class SupabaseDataSource {
             .from(AppConstants.bookingsTable)
             .update({'status': 'cancelled', 'completed_at': DateTime.now().toIso8601String()})
             .eq('id', bookingId);
+        final rideId = current['ride_id']?.toString();
+        final seats = (current['seats_requested'] as int?) ?? 1;
+        if (rideId != null) {
+          await incrementAvailableSeats(rideId, count: seats);
+        }
       }
       return true;
     } catch (_) {
@@ -476,10 +598,10 @@ class SupabaseDataSource {
       try {
         final data = await _client
             .from(AppConstants.bookingsTable)
-            .select('otp')
+            .select('otp_code')
             .eq('id', bookingId)
             .single();
-        final storedOtp = data['otp'] as String?;
+        final storedOtp = data['otp_code'] as String?;
         if (storedOtp == otp) {
           await _client
               .from(AppConstants.bookingsTable)
@@ -531,11 +653,11 @@ class SupabaseDataSource {
     double? speed,
   }) async {
     await _client.from(AppConstants.liveLocationsTable).upsert({
-      'driver_id': driverId,
-      'latitude': latitude,
-      'longitude': longitude,
-      'bearing': bearing,
-      'speed': speed,
+      'user_id': driverId,
+      'lat': latitude,
+      'lng': longitude,
+      'heading': bearing ?? 0,
+      'speed': speed ?? 0,
       'updated_at': DateTime.now().toIso8601String(),
     });
   }
@@ -545,7 +667,7 @@ class SupabaseDataSource {
       final data = await _client
           .from(AppConstants.liveLocationsTable)
           .select()
-          .eq('driver_id', driverId)
+          .eq('user_id', driverId)
           .maybeSingle();
       return data != null ? LiveLocationModel.fromJson(data) : null;
     } catch (_) {
@@ -557,27 +679,61 @@ class SupabaseDataSource {
     await _client
         .from(AppConstants.liveLocationsTable)
         .delete()
-        .eq('driver_id', driverId);
+        .eq('user_id', driverId);
   }
 
   // ─── Realtime Subscriptions ───────────────────────────────────────────────
 
-  /// Decrement available_seats by 1 when a booking is accepted
-  Future<void> decrementAvailableSeats(String rideId) async {
+  /// Decrement available_seats by [count] when a booking is accepted
+  Future<void> decrementAvailableSeats(String rideId, {int count = 1}) async {
     try {
-      // Fetch current seats, decrement, update
       final ride = await _client
           .from(AppConstants.ridesTable)
           .select('available_seats')
           .eq('id', rideId)
           .single();
       final current = (ride['available_seats'] as int?) ?? 0;
-      if (current > 0) {
-        await _client
-            .from(AppConstants.ridesTable)
-            .update({'available_seats': current - 1})
-            .eq('id', rideId);
-      }
+      final next = (current - count).clamp(0, 99);
+      await _client
+          .from(AppConstants.ridesTable)
+          .update({'available_seats': next})
+          .eq('id', rideId);
+    } catch (_) {}
+  }
+
+  /// Restore available_seats when an accepted booking is cancelled/rejected
+  Future<void> incrementAvailableSeats(String rideId, {int count = 1}) async {
+    try {
+      final ride = await _client
+          .from(AppConstants.ridesTable)
+          .select('available_seats, total_seats')
+          .eq('id', rideId)
+          .single();
+      final current = (ride['available_seats'] as int?) ?? 0;
+      final total = (ride['total_seats'] as int?) ?? (current + count);
+      final next = (current + count).clamp(0, total);
+      await _client
+          .from(AppConstants.ridesTable)
+          .update({'available_seats': next})
+          .eq('id', rideId);
+    } catch (_) {}
+  }
+
+  Future<void> submitRating({
+    required String rideId,
+    required String raterId,
+    required String rateeId,
+    required int rating,
+    String? feedback,
+  }) async {
+    try {
+      await _client.from('ratings').insert({
+        'ride_id': rideId,
+        'rater_id': raterId,
+        'ratee_id': rateeId,
+        'rating': rating,
+        'feedback': feedback,
+      });
     } catch (_) {}
   }
 
@@ -615,7 +771,7 @@ class SupabaseDataSource {
           table: AppConstants.liveLocationsTable,
           filter: PostgresChangeFilter(
             type: PostgresChangeFilterType.eq,
-            column: 'driver_id',
+            column: 'user_id',
             value: driverId,
           ),
           callback: (payload) {

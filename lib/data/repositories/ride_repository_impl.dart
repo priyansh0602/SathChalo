@@ -1,6 +1,8 @@
-import 'package:google_maps_flutter/google_maps_flutter.dart';
-import '../datasources/supabase_datasource.dart';
+import 'package:latlong2/latlong.dart';
+import '../../core/constants/app_constants.dart';
+import '../datasources/local_storage_service.dart';
 import '../datasources/maps_service.dart';
+import '../datasources/supabase_datasource.dart';
 import '../models/profile_model.dart';
 
 abstract class RideRepository {
@@ -11,6 +13,11 @@ abstract class RideRepository {
     required double dropoffLng,
     String vehicleType = 'car',
     int seatsNeeded = 1,
+    DateTime? requestedTime,
+    String? communityDomain,
+    bool trustedCircleOnly = false,
+    bool womenOnly = false,
+    bool requesterIsFemale = false,
   });
 
   Future<RideModel> createRide({
@@ -26,6 +33,11 @@ abstract class RideRepository {
     required DateTime departureTime,
     double? pricePerSeat,
     String vehicleType = 'car',
+    bool isRecurring = false,
+    List<String> recurringDays = const [],
+    String? communityDomain,
+    bool isWomenOnly = false,
+    ProfileModel? driverProfile,
   });
 
   Future<BookingModel> requestSeat({
@@ -54,14 +66,17 @@ abstract class RideRepository {
 class RideRepositoryImpl implements RideRepository {
   final SupabaseDataSource _supabase;
   final MapsService _mapsService;
+  final LocalStorageService _storage;
 
   RideRepositoryImpl({
     required SupabaseDataSource supabase,
     required MapsService mapsService,
+    required LocalStorageService storage,
   })  : _supabase = supabase,
-        _mapsService = mapsService;
+        _mapsService = mapsService,
+        _storage = storage;
 
-  // ─── Find Matching Rides (400m corridor) ─────────────────────────────────
+  // ─── Smart Matching (~1.5 km corridor, same direction, ±15 min) ──────────
   @override
   Future<List<RideModel>> findMatchingRides({
     required double pickupLat,
@@ -70,58 +85,115 @@ class RideRepositoryImpl implements RideRepository {
     required double dropoffLng,
     String vehicleType = 'car',
     int seatsNeeded = 1,
+    DateTime? requestedTime,
+    String? communityDomain,
+    bool trustedCircleOnly = false,
+    bool womenOnly = false,
+    bool requesterIsFemale = false,
   }) async {
-    // 1. Try Supabase RPC (PostGIS spatial query)
-    final serverResults = await _supabase.findMatchingRides(
-      pickupLat: pickupLat,
-      pickupLng: pickupLng,
-      dropoffLat: dropoffLat,
-      dropoffLng: dropoffLng,
-      vehicleType: vehicleType,
-      seatsNeeded: seatsNeeded,
-    );
-
-    if (serverResults.isNotEmpty) return serverResults;
-
-    // 2. Client-side fallback: fetch active rides and filter
+    if (womenOnly && !requesterIsFemale) {
+      return [];
+    }
     final pickup = LatLng(pickupLat, pickupLng);
     final dropoff = LatLng(dropoffLat, dropoffLng);
 
-    // Get all pending rides (limited fetch)
+    final candidateRides = <RideModel>[];
+
+    // 1. Try Supabase RPC (PostGIS spatial query)
     try {
-      final allRides = await _supabase.client
-          .from('rides')
-          .select('*, driver:profiles(*)')
-          .eq('status', 'pending')
-          .limit(50);
+      final serverResults = await _supabase.findMatchingRides(
+        pickupLat: pickupLat,
+        pickupLng: pickupLng,
+        dropoffLat: dropoffLat,
+        dropoffLng: dropoffLng,
+        radiusMeters: AppConstants.matchRadiusMeters,
+        vehicleType: vehicleType,
+        seatsNeeded: seatsNeeded,
+      );
+      candidateRides.addAll(serverResults);
+    } catch (_) {}
 
-      final rides = (allRides as List)
-          .map((e) => RideModel.fromJson(e as Map<String, dynamic>))
-          .toList();
+    // 2. Try Supabase pending/active rides table if RPC returned empty
+    if (candidateRides.isEmpty) {
+      try {
+        final allRides = await _supabase.client
+            .from('rides')
+            .select('*, driver:profiles(*)')
+            .inFilter('status', ['pending', 'active'])
+            .limit(50);
 
-      // Client-side 400m corridor filter
-      return rides.where((ride) {
-        if (ride.routePolyline.isEmpty) return false;
-        final polyPoints = _mapsService.decodePolyline(ride.routePolyline);
-        if (polyPoints.isEmpty) return false;
-
-        final pickupNear = _mapsService.isPointNearPolyline(
-          point: pickup,
-          polylinePoints: polyPoints,
+        candidateRides.addAll(
+          (allRides as List)
+              .map((e) => RideModel.fromJson(e as Map<String, dynamic>)),
         );
-        final dropoffNear = _mapsService.isPointNearPolyline(
-          point: dropoff,
-          polylinePoints: polyPoints,
-        );
-
-        return pickupNear && dropoffNear;
-      }).toList();
-    } catch (_) {
-      return [];
+      } catch (_) {}
     }
+
+    // 3. Merge local created rides + seeded Jaipur demo rides for offline demo
+    final localRides = await _storage.loadLocalRides();
+    final seeded = _storage.seededJaipurRides(anchorTime: requestedTime);
+    final seenIds = candidateRides.map((r) => r.id).toSet();
+    for (final ride in [...localRides, ...seeded]) {
+      if (!seenIds.contains(ride.id)) {
+        candidateRides.add(ride);
+        seenIds.add(ride.id);
+      }
+    }
+
+    // 4. Apply smart direction + 1.5 km corridor + ±15 min + women-only filters
+    return candidateRides.where((ride) {
+      if (ride.availableSeats < seatsNeeded) return false;
+      if (ride.vehicleType != vehicleType) return false;
+
+      // Both rider and driver must be Aadhaar-verified women when either enables Women-Only Mode
+      if (womenOnly) {
+        if (!requesterIsFemale) return false;
+        final driverIsFemale = ride.driver?.isFemaleVerified ?? false;
+        if (!ride.isWomenOnly && !driverIsFemale) return false;
+      }
+      if (ride.isWomenOnly && !requesterIsFemale) {
+        return false;
+      }
+
+      if (trustedCircleOnly &&
+          communityDomain != null &&
+          communityDomain.isNotEmpty &&
+          ride.communityDomain != null &&
+          ride.communityDomain!.isNotEmpty &&
+          ride.communityDomain != communityDomain) {
+        return false;
+      }
+
+      if (requestedTime != null && !_matchesTimeWindow(ride, requestedTime)) {
+        return false;
+      }
+
+      if (ride.routePolyline.isEmpty) return false;
+      final polyPoints = _mapsService.decodePolyline(ride.routePolyline);
+      if (polyPoints.length < 2) return false;
+
+      return _mapsService.isDirectionCompatible(
+        pickup: pickup,
+        dropoff: dropoff,
+        polylinePoints: polyPoints,
+        radiusMeters: AppConstants.matchRadiusMeters,
+      );
+    }).toList();
   }
 
-  // ─── Create Ride ──────────────────────────────────────────────────────────
+  bool _matchesTimeWindow(RideModel ride, DateTime requested) {
+    final dep = ride.departureTime;
+    if (ride.isRecurring) {
+      final depMinutes = dep.hour * 60 + dep.minute;
+      final reqMinutes = requested.hour * 60 + requested.minute;
+      return (depMinutes - reqMinutes).abs() <=
+          AppConstants.matchTimeWindowMinutes;
+    }
+    return dep.difference(requested).abs().inMinutes <=
+        AppConstants.matchTimeWindowMinutes;
+  }
+
+  // ─── Create Ride (Supabase + Local fallback) ──────────────────────────────
   @override
   Future<RideModel> createRide({
     required String driverId,
@@ -136,21 +208,69 @@ class RideRepositoryImpl implements RideRepository {
     required DateTime departureTime,
     double? pricePerSeat,
     String vehicleType = 'car',
+    bool isRecurring = false,
+    List<String> recurringDays = const [],
+    String? communityDomain,
+    bool isWomenOnly = false,
+    ProfileModel? driverProfile,
   }) async {
-    return await _supabase.createRide(
-      driverId: driverId,
-      originAddress: originAddress,
-      destinationAddress: destinationAddress,
-      originLat: originLat,
-      originLng: originLng,
-      destinationLat: destinationLat,
-      destinationLng: destinationLng,
-      routePolyline: routePolyline,
-      availableSeats: availableSeats,
-      departureTime: departureTime,
-      pricePerSeat: pricePerSeat,
-      vehicleType: vehicleType,
-    );
+    final verifiedWomenOnly =
+        isWomenOnly && (driverProfile?.isFemaleVerified ?? false);
+    try {
+      final remote = await _supabase.createRide(
+        driverId: driverId,
+        originAddress: originAddress,
+        destinationAddress: destinationAddress,
+        originLat: originLat,
+        originLng: originLng,
+        destinationLat: destinationLat,
+        destinationLng: destinationLng,
+        routePolyline: routePolyline,
+        availableSeats: availableSeats,
+        departureTime: departureTime,
+        pricePerSeat: pricePerSeat,
+        vehicleType: vehicleType,
+        isRecurring: isRecurring,
+        recurringDays: recurringDays,
+        communityDomain: communityDomain,
+        isWomenOnly: verifiedWomenOnly,
+      );
+      final enriched = remote.copyWith(
+        isRecurring: isRecurring,
+        recurringDays: recurringDays,
+        communityDomain: communityDomain,
+        isWomenOnly: verifiedWomenOnly,
+        driver: driverProfile,
+      );
+      await _storage.saveLocalRide(enriched);
+      return enriched;
+    } catch (_) {
+      final localRide = RideModel(
+        id: 'local_ride_${DateTime.now().millisecondsSinceEpoch}',
+        driverId: driverId,
+        originAddress: originAddress,
+        destinationAddress: destinationAddress,
+        originLat: originLat,
+        originLng: originLng,
+        destinationLat: destinationLat,
+        destinationLng: destinationLng,
+        routePolyline: routePolyline,
+        availableSeats: availableSeats,
+        totalSeats: availableSeats,
+        departureTime: departureTime,
+        status: AppConstants.statusPending,
+        pricePerSeat: pricePerSeat,
+        vehicleType: vehicleType,
+        isRecurring: isRecurring,
+        recurringDays: recurringDays,
+        communityDomain: communityDomain,
+        isWomenOnly: verifiedWomenOnly,
+        driver: driverProfile,
+        createdAt: DateTime.now(),
+      );
+      await _storage.saveLocalRide(localRide);
+      return localRide;
+    }
   }
 
   // ─── Request Seat ─────────────────────────────────────────────────────────
@@ -167,18 +287,42 @@ class RideRepositoryImpl implements RideRepository {
     int seatsRequested = 1,
     String vehicleType = 'car',
   }) async {
-    return await _supabase.createBooking(
-      rideId: rideId,
-      passengerId: passengerId,
-      pickupAddress: pickupAddress,
-      dropoffAddress: dropoffAddress,
-      pickupLat: pickupLat,
-      pickupLng: pickupLng,
-      dropoffLat: dropoffLat,
-      dropoffLng: dropoffLng,
-      seatsRequested: seatsRequested,
-      vehicleType: vehicleType,
-    );
+    try {
+      return await _supabase.createBooking(
+        rideId: rideId,
+        passengerId: passengerId,
+        pickupAddress: pickupAddress,
+        dropoffAddress: dropoffAddress,
+        pickupLat: pickupLat,
+        pickupLng: pickupLng,
+        dropoffLat: dropoffLat,
+        dropoffLng: dropoffLng,
+        seatsRequested: seatsRequested,
+        vehicleType: vehicleType,
+      );
+    } catch (_) {
+      final otp =
+          (1000 + (DateTime.now().millisecondsSinceEpoch % 9000)).toString();
+      final booking = BookingModel(
+        id: 'local_booking_${DateTime.now().millisecondsSinceEpoch}',
+        rideId: rideId,
+        passengerId: passengerId,
+        pickupAddress: pickupAddress,
+        dropoffAddress: dropoffAddress,
+        pickupLat: pickupLat,
+        pickupLng: pickupLng,
+        dropoffLat: dropoffLat,
+        dropoffLng: dropoffLng,
+        status: AppConstants.bookingPending,
+        otp: otp,
+        otpVerified: false,
+        seatsRequested: seatsRequested,
+        vehicleType: vehicleType,
+        requestedAt: DateTime.now(),
+      );
+      await _storage.saveLocalBooking(booking);
+      return booking;
+    }
   }
 
   // ─── Booking Actions ──────────────────────────────────────────────────────
@@ -220,8 +364,7 @@ class RideRepositoryImpl implements RideRepository {
   Future<bool> startRide(String rideId) async {
     try {
       await _supabase.updateRideStatus(
-          rideId: rideId, status: 'in_progress');
-      // Also update all accepted bookings
+          rideId: rideId, status: 'active');
       final bookings = await _supabase.getBookingsByRide(rideId);
       for (final b in bookings) {
         if (b.isAccepted) {
@@ -254,10 +397,14 @@ class RideRepositoryImpl implements RideRepository {
 
   @override
   Future<List<BookingModel>> getRideBookings(String rideId) async {
-    return await _supabase.getBookingsByRide(rideId);
+    try {
+      return await _supabase.getBookingsByRide(rideId);
+    } catch (_) {
+      final local = await _storage.loadLocalBookings();
+      return local.where((b) => b.rideId == rideId).toList();
+    }
   }
 
-  // ─── Profile ──────────────────────────────────────────────────────────────
   @override
   Future<ProfileModel?> getProfile(String userId) async {
     return await _supabase.getProfile(userId);

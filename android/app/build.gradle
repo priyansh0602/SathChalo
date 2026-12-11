@@ -22,6 +22,17 @@ if (flutterVersionName == null) {
     flutterVersionName = '1.0'
 }
 
+def googleMapsKey = System.getenv('GOOGLE_MAPS_API_KEY') ?: ''
+def envFile = rootProject.file('../.env')
+if (envFile.exists()) {
+    envFile.eachLine('UTF-8') { line ->
+        def trimmed = line.trim()
+        if (trimmed.startsWith('GOOGLE_MAPS_API_KEY=')) {
+            googleMapsKey = trimmed.substring('GOOGLE_MAPS_API_KEY='.length()).trim().replaceAll('^[\"\']|[\"\']\$', '')
+        }
+    }
+}
+
 android {
     namespace "com.sathchalo.app"
     compileSdkVersion flutter.compileSdkVersion
@@ -42,11 +53,12 @@ android {
 
     defaultConfig {
         applicationId "com.sathchalo.app"
-        minSdkVersion flutter.minSdkVersion
+        minSdkVersion Math.max(flutter.minSdkVersion, 21)
         targetSdkVersion flutter.targetSdkVersion
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
         multiDexEnabled true
+        manifestPlaceholders.put("googleMapsApiKey", googleMapsKey)
     }
 
     buildTypes {
@@ -61,6 +73,5 @@ flutter {
 }
 
 dependencies {
-    implementation "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.0"
     implementation 'androidx.multidex:multidex:2.0.1'
 }

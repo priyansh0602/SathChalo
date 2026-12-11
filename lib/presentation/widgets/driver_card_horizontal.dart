@@ -136,11 +136,12 @@ class DriverCardHorizontal extends StatelessWidget {
                     ),
                     const SizedBox(width: 8),
                     _StatBlock(
-                      icon: Icons.payments_outlined,
-                      value: ride.pricePerSeat != null
+                      icon: Icons.local_gas_station_outlined,
+                      value: (ride.pricePerSeat != null &&
+                              ride.pricePerSeat! > 0)
                           ? '₹${ride.pricePerSeat!.toStringAsFixed(0)}'
                           : 'Free',
-                      label: 'per seat',
+                      label: 'fuel share',
                     ),
                   ],
                 ),
@@ -217,7 +218,9 @@ class DriverCardHorizontal extends StatelessWidget {
                         size: 13, color: AppTheme.textSecondary),
                     const SizedBox(width: 4),
                     Text(
-                      'Departs ${ride.departureTimeFormatted}',
+                      ride.isRecurring
+                          ? ride.recurringScheduleLabel
+                          : 'Departs ${ride.departureTimeFormatted}',
                       style: const TextStyle(
                         fontSize: 11,
                         color: AppTheme.textSecondary,
@@ -239,7 +242,7 @@ class DriverCardHorizontal extends StatelessWidget {
                               size: 10, color: AppTheme.accentGreen),
                           const SizedBox(width: 3),
                           Text(
-                            '400m match',
+                            driver?.institutionName ?? '1.5 km match',
                             style: TextStyle(
                               fontSize: 10,
                               fontWeight: FontWeight.w600,

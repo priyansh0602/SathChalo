@@ -1,12 +1,14 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:latlong2/latlong.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/constants/app_theme.dart';
-import '../../../data/models/profile_model.dart';
 import '../../../data/models/map_models.dart';
-import '../../providers/driver_provider.dart';
 import '../../providers/app_providers.dart';
+import '../../widgets/map_widget.dart';
+import '../../widgets/safety_panel.dart';
+import '../common/map_picker_screen.dart';
 import '../driver/searching_riders_screen.dart';
 
 class OfferRideScreen extends ConsumerStatefulWidget {
@@ -17,7 +19,8 @@ class OfferRideScreen extends ConsumerStatefulWidget {
 }
 
 class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
-  GoogleMapController? _mapCtrl;
+  AppMapController? _mapCtrl;
+  Timer? _searchDebounce;
 
   // Step: 0=origin, 1=destination, 2=route, 3=details, 4=confirm
   int _step = 0;
@@ -38,30 +41,81 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
       if (search.pickupAddress.isNotEmpty) {
         _originCtrl.text = search.pickupAddress;
       }
+      if (search.dropoffAddress.isNotEmpty) {
+        _destinationCtrl.text = search.dropoffAddress;
+      }
     });
   }
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     _originCtrl.dispose();
     _destinationCtrl.dispose();
     _priceCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _onSearchChanged(String value, bool isOrigin) async {
+  void _onSearchChanged(String value, bool isOrigin) {
     setState(() {
       _isSearchingOrigin = isOrigin;
-      _isLoadingSuggestions = true;
     });
-    final bias = ref.read(currentLatLngProvider);
-    final maps = ref.read(mapsServiceProvider);
-    final suggestions =
-        await maps.getPlaceSuggestions(input: value, biasLocation: bias);
-    setState(() {
-      _suggestions = suggestions;
-      _isLoadingSuggestions = false;
+    _searchDebounce?.cancel();
+    if (value.trim().length < 2) {
+      setState(() {
+        _suggestions = [];
+        _isLoadingSuggestions = false;
+      });
+      return;
+    }
+
+    _searchDebounce = Timer(const Duration(milliseconds: 350), () async {
+      if (!mounted) return;
+      setState(() => _isLoadingSuggestions = true);
+      final bias = ref.read(currentLatLngProvider);
+      final maps = ref.read(mapsServiceProvider);
+      final suggestions =
+          await maps.getPlaceSuggestions(input: value, biasLocation: bias);
+      if (!mounted) return;
+      setState(() {
+        _suggestions = suggestions;
+        _isLoadingSuggestions = false;
+      });
     });
+  }
+
+  Future<void> _pickOnMap({required bool isOrigin}) async {
+    FocusScope.of(context).unfocus();
+    final search = ref.read(searchProvider);
+    final result = await Navigator.push<PickedLocation>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MapPickerScreen(
+          title: isOrigin ? 'Pinpoint Start Location' : 'Pinpoint Destination',
+          initialPosition: isOrigin
+              ? (search.pickupLatLng ?? ref.read(currentLatLngProvider))
+              : (search.dropoffLatLng ??
+                  search.pickupLatLng ??
+                  ref.read(currentLatLngProvider)),
+          initialAddress:
+              isOrigin ? search.pickupAddress : search.dropoffAddress,
+          pinColor: isOrigin ? AppTheme.accentGreen : AppTheme.errorRed,
+        ),
+      ),
+    );
+    if (result == null || !mounted) return;
+
+    if (isOrigin) {
+      _originCtrl.text = result.address;
+      ref
+          .read(searchProvider.notifier)
+          .setPickupPin(result.latLng, result.address);
+    } else {
+      _destinationCtrl.text = result.address;
+      ref
+          .read(searchProvider.notifier)
+          .setDropoffPin(result.latLng, result.address);
+    }
   }
 
   Future<void> _onInputSubmitted() async {
@@ -72,19 +126,18 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
 
   Future<void> _selectSuggestion(PlaceSuggestion s) async {
     final maps = ref.read(mapsServiceProvider);
-    final latLng = await maps.getPlaceLatLng(s.placeId);
+    final latLng =
+        s.location ?? await maps.getPlaceLatLng(s.placeId, suggestion: s);
+    if (!mounted) return;
     setState(() => _suggestions = []);
+    if (latLng == null) return;
 
     if (_isSearchingOrigin) {
       _originCtrl.text = s.fullText;
-      ref.read(searchProvider.notifier).state = ref
-          .read(searchProvider)
-          .copyWith(pickupAddress: s.fullText, pickupLatLng: latLng);
+      ref.read(searchProvider.notifier).setPickupPin(latLng, s.fullText);
     } else {
       _destinationCtrl.text = s.fullText;
-      ref.read(searchProvider.notifier).state = ref
-          .read(searchProvider)
-          .copyWith(dropoffAddress: s.fullText, dropoffLatLng: latLng);
+      ref.read(searchProvider.notifier).setDropoffPin(latLng, s.fullText);
     }
 
     final search = ref.read(searchProvider);
@@ -110,10 +163,93 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
       final points =
           maps.decodePolyline(offerState.selectedRoute!.encodedPolyline);
       if (points.isNotEmpty) {
-        final bounds = maps.boundsFromLatLngList(points);
-        _mapCtrl!.animateCamera(CameraUpdate.newLatLngBounds(bounds, 60));
+        _mapCtrl!.fitPoints(points, padding: 48);
       }
     }
+  }
+
+  Future<bool> _ensureVehicleDetailsSaved() async {
+    final profile = ref.read(authProvider);
+    if (profile != null && profile.hasVehicle) return true;
+
+    final plateCtrl = TextEditingController(text: profile?.vehicleNumber ?? '');
+    final modelCtrl = TextEditingController(text: profile?.vehicleModel ?? '');
+    final colorCtrl = TextEditingController(text: profile?.vehicleColor ?? '');
+
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Save Vehicle Details (Safe Ride)',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Verified vehicle plate & model are shown on the Safe Ride checklist.',
+              style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: plateCtrl,
+              textCapitalization: TextCapitalization.characters,
+              decoration: const InputDecoration(
+                labelText: 'Vehicle Number',
+                hintText: 'RJ 14 CW 4821',
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: modelCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Vehicle Model',
+                hintText: 'e.g. Maruti Swift / Activa',
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: colorCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Color',
+                hintText: 'e.g. White',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              if (plateCtrl.text.trim().length < 4 ||
+                  modelCtrl.text.trim().isEmpty) {
+                return;
+              }
+              Navigator.pop(ctx, true);
+            },
+            style: ElevatedButton.styleFrom(minimumSize: const Size(110, 44)),
+            child: const Text('Save & Continue'),
+          ),
+        ],
+      ),
+    );
+
+    if (saved == true) {
+      await ref.read(authProvider.notifier).updateVehicleInfo(
+            vehicleNumber: plateCtrl.text.trim().toUpperCase(),
+            vehicleModel: modelCtrl.text.trim(),
+            vehicleColor: colorCtrl.text.trim().isEmpty
+                ? 'White'
+                : colorCtrl.text.trim(),
+          );
+    }
+
+    plateCtrl.dispose();
+    modelCtrl.dispose();
+    colorCtrl.dispose();
+    return saved == true;
   }
 
   Future<void> _offerRide() async {
@@ -128,17 +264,35 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
       if (profile == null) return;
     }
 
+    final hasVehicle = await _ensureVehicleDetailsSaved();
+    if (!hasVehicle || !mounted) return;
+    profile = ref.read(authProvider)!;
+
     final search = ref.read(searchProvider);
     if (!search.isComplete) return;
 
+    final vehicleLabel =
+        '${profile.vehicleNumber ?? ''} • ${profile.vehicleModel ?? ''}'.trim();
+    final checklistOk = await showSafeRideChecklistDialog(
+      context: context,
+      vehicleLabel: vehicleLabel,
+      partnerLabel: profile.fullName,
+      communityLabel: profile.institutionName ?? 'Verified Community',
+      contacts: profile.trustedContacts,
+    );
+    if (!checklistOk || !mounted) return;
+
     setState(() => _isLoadingSuggestions = true);
 
+    final isWomenOnlyRide = search.womenOnlyMode && profile.isFemaleVerified;
     await ref.read(offerRideProvider.notifier).offerRide(
           driverId: profile.id,
           originAddress: search.pickupAddress,
           destinationAddress: search.dropoffAddress,
           origin: search.pickupLatLng!,
           destination: search.dropoffLatLng!,
+          isWomenOnly: isWomenOnlyRide,
+          driverProfile: profile,
         );
 
     setState(() => _isLoadingSuggestions = false);
@@ -168,6 +322,16 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<double?>(
+      offerRideProvider.select((s) => s.pricePerSeat),
+      (prev, next) {
+        final formatted = (next ?? 0) > 0 ? next!.round().toString() : '';
+        if (_priceCtrl.text != formatted) {
+          _priceCtrl.text = formatted;
+        }
+      },
+    );
+
     final offerState = ref.watch(offerRideProvider);
     final search = ref.watch(searchProvider);
 
@@ -258,34 +422,70 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
                   Expanded(
                     child: Column(
                       children: [
-                        TextField(
-                          controller: _originCtrl,
-                          onChanged: (v) => _onSearchChanged(v, true),
-                          onTap: () =>
-                              setState(() => _isSearchingOrigin = true),
-                          onSubmitted: (_) => _onInputSubmitted(),
-                          decoration: const InputDecoration(
-                            hintText: 'From where?',
-                            border: InputBorder.none,
-                            contentPadding: EdgeInsets.symmetric(vertical: 12),
-                          ),
-                          style: const TextStyle(
-                              fontSize: 15, fontWeight: FontWeight.w500),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _originCtrl,
+                                onChanged: (v) => _onSearchChanged(v, true),
+                                onTap: () =>
+                                    setState(() => _isSearchingOrigin = true),
+                                onSubmitted: (_) => _onInputSubmitted(),
+                                decoration: const InputDecoration(
+                                  hintText: 'From where?',
+                                  border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  filled: false,
+                                  contentPadding:
+                                      EdgeInsets.symmetric(vertical: 12),
+                                ),
+                                style: const TextStyle(
+                                    fontSize: 15, fontWeight: FontWeight.w500),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Pin start on map',
+                              icon: const Icon(
+                                  Icons.add_location_alt_outlined,
+                                  size: 20,
+                                  color: AppTheme.primary),
+                              onPressed: () => _pickOnMap(isOrigin: true),
+                            ),
+                          ],
                         ),
                         Container(height: 1, color: AppTheme.divider),
-                        TextField(
-                          controller: _destinationCtrl,
-                          onChanged: (v) => _onSearchChanged(v, false),
-                          onTap: () =>
-                              setState(() => _isSearchingOrigin = false),
-                          onSubmitted: (_) => _onInputSubmitted(),
-                          decoration: const InputDecoration(
-                            hintText: 'Where to?',
-                            border: InputBorder.none,
-                            contentPadding: EdgeInsets.symmetric(vertical: 12),
-                          ),
-                          style: const TextStyle(
-                              fontSize: 15, fontWeight: FontWeight.w500),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: _destinationCtrl,
+                                onChanged: (v) => _onSearchChanged(v, false),
+                                onTap: () =>
+                                    setState(() => _isSearchingOrigin = false),
+                                onSubmitted: (_) => _onInputSubmitted(),
+                                decoration: const InputDecoration(
+                                  hintText: 'Where to?',
+                                  border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  filled: false,
+                                  contentPadding:
+                                      EdgeInsets.symmetric(vertical: 12),
+                                ),
+                                style: const TextStyle(
+                                    fontSize: 15, fontWeight: FontWeight.w500),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Pin destination on map',
+                              icon: const Icon(
+                                  Icons.add_location_alt_outlined,
+                                  size: 20,
+                                  color: AppTheme.primary),
+                              onPressed: () => _pickOnMap(isOrigin: false),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -374,10 +574,10 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
                   color: AppTheme.textSecondary)),
           const SizedBox(height: 12),
           ...[
-            '🎯 Passengers within 400m of your route can request a seat',
-            '💰 Set a fair price — typically ₹2–5 per km',
-            '⭐ Maintain a good rating for more ride requests',
-            '🔒 Always verify the OTP before starting the ride',
+            '🎯 Community members within 1.5 km along your route can request a seat',
+            '⛽ Fuel cost share is auto-capped — never a commercial fare',
+            '📅 Enable Recurring Route for fixed Mon–Fri commutes',
+            '🔒 Verify the OTP and vehicle details before starting',
           ].map((tip) => Padding(
                 padding: const EdgeInsets.only(bottom: 10),
                 child: Text(tip,
@@ -398,23 +598,25 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
         // Map
         SizedBox(
           height: 220,
-          child: GoogleMap(
-            initialCameraPosition: CameraPosition(
-              target: search.pickupLatLng ??
-                  LatLng(AppConstants.defaultLat, AppConstants.defaultLng),
-              zoom: 12,
-            ),
-            myLocationEnabled: false,
-            zoomControlsEnabled: false,
-            mapToolbarEnabled: false,
+          child: MapWidget(
+            initialPosition: search.pickupLatLng ??
+                const LatLng(AppConstants.defaultLat, AppConstants.defaultLng),
+            zoom: 12,
             onMapCreated: (ctrl) {
               _mapCtrl = ctrl;
-              ctrl.setMapStyle(AppTheme.mapStyle);
+              if (offerState.selectedRoute != null) {
+                final maps = ref.read(mapsServiceProvider);
+                final points = maps
+                    .decodePolyline(offerState.selectedRoute!.encodedPolyline);
+                if (points.isNotEmpty) {
+                  ctrl.fitPoints(points, padding: 40);
+                }
+              }
             },
             polylines: offerState.selectedRoute != null
-                ? {
-                    Polyline(
-                      polylineId: const PolylineId('route'),
+                ? [
+                    MapPolylineData(
+                      id: 'offer_route',
                       color: AppTheme.primary,
                       width: 5,
                       points: ref
@@ -422,22 +624,24 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
                           .decodePolyline(
                               offerState.selectedRoute!.encodedPolyline),
                     ),
-                  }
-                : {},
-            markers: {
+                  ]
+                : [],
+            markers: [
               if (search.pickupLatLng != null)
-                Marker(
-                  markerId: const MarkerId('origin'),
-                  position: search.pickupLatLng!,
-                  icon: BitmapDescriptor.defaultMarkerWithHue(
-                      BitmapDescriptor.hueGreen),
+                MapPinData(
+                  id: 'origin',
+                  point: search.pickupLatLng!,
+                  hue: MapPinData.hueGreen,
+                  title: 'Start',
                 ),
               if (search.dropoffLatLng != null)
-                Marker(
-                  markerId: const MarkerId('dest'),
-                  position: search.dropoffLatLng!,
+                MapPinData(
+                  id: 'dest',
+                  point: search.dropoffLatLng!,
+                  hue: MapPinData.hueRed,
+                  title: 'Destination',
                 ),
-            },
+            ],
           ),
         ),
 
@@ -469,10 +673,7 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
                             final points =
                                 maps.decodePolyline(route.encodedPolyline);
                             if (points.isNotEmpty && _mapCtrl != null) {
-                              _mapCtrl!.animateCamera(
-                                CameraUpdate.newLatLngBounds(
-                                    maps.boundsFromLatLngList(points), 40),
-                              );
+                              _mapCtrl!.fitPoints(points, padding: 40);
                             }
                           },
                         );
@@ -650,44 +851,258 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
 
           const SizedBox(height: 16),
 
-          // Price
+          // Women-Only Ride toggle (synced with main screen, Aadhaar-female verified)
+          Builder(
+            builder: (context) {
+              final search = ref.watch(searchProvider);
+              final profile = ref.watch(authProvider);
+              final enabled = search.womenOnlyMode &&
+                  (profile?.isFemaleVerified ?? false);
+              return _DetailSection(
+                title: 'Rider Preference',
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: enabled
+                        ? AppTheme.accentGreen.withValues(alpha: 0.08)
+                        : AppTheme.background,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color:
+                          enabled ? AppTheme.accentGreen : AppTheme.divider,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.verified_user_rounded,
+                        size: 18,
+                        color: enabled
+                            ? AppTheme.accentGreen
+                            : AppTheme.textSecondary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Women-Only Ride',
+                              style: TextStyle(
+                                  fontSize: 13, fontWeight: FontWeight.w700),
+                            ),
+                            Text(
+                              enabled
+                                  ? 'Only Aadhaar-verified women can book this ride'
+                                  : 'Open to all verified passengers',
+                              style: const TextStyle(
+                                  fontSize: 11, color: AppTheme.textSecondary),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch.adaptive(
+                        value: enabled,
+                        activeTrackColor: AppTheme.accentGreen,
+                        onChanged: (v) {
+                          final err = ref
+                              .read(searchProvider.notifier)
+                              .trySetWomenOnlyMode(v, profile);
+                          if (err != null) {
+                            _showSnack(err);
+                          }
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+
+          const SizedBox(height: 16),
+
+          // Fixed recurring route (e.g. Mon-Fri)
           _DetailSection(
-            title: 'Price per Seat (Optional)',
-            child: TextField(
-              controller: _priceCtrl,
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              onChanged: (v) {
-                final price = double.tryParse(v);
-                ref.read(offerRideProvider.notifier).setPrice(price);
-              },
-              decoration: InputDecoration(
-                hintText: 'e.g. 50',
-                prefixIcon: const Padding(
-                  padding: EdgeInsets.only(left: 12, right: 8),
-                  child: Text('₹',
-                      style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                          color: AppTheme.textPrimary)),
-                ),
-                prefixIconConstraints: const BoxConstraints(minWidth: 0),
-                filled: true,
-                fillColor: AppTheme.background,
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: AppTheme.divider),
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: const BorderSide(color: AppTheme.divider),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide:
-                      const BorderSide(color: AppTheme.primary, width: 2),
-                ),
+            title: 'Schedule Type',
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: AppTheme.background,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: AppTheme.divider),
               ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.repeat_rounded,
+                          size: 18, color: AppTheme.textPrimary),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Fixed Recurring Route (e.g. Mon–Fri)',
+                          style: TextStyle(
+                              fontSize: 13, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      Switch.adaptive(
+                        value: offerState.isRecurring,
+                        activeColor: AppTheme.accentGreen,
+                        onChanged: (v) => ref
+                            .read(offerRideProvider.notifier)
+                            .setRecurring(v),
+                      ),
+                    ],
+                  ),
+                  if (offerState.isRecurring) ...[
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children:
+                          ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d) {
+                        final selected = offerState.recurringDays.contains(d);
+                        return FilterChip(
+                          label: Text(d, style: const TextStyle(fontSize: 11)),
+                          selected: selected,
+                          selectedColor: AppTheme.accentGreen.withOpacity(0.2),
+                          onSelected: (_) => ref
+                              .read(offerRideProvider.notifier)
+                              .toggleRecurringDay(d),
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+
+          const SizedBox(height: 16),
+
+          // Fuel Cost-Sharing Calculator (never a fare or profit)
+          _DetailSection(
+            title: 'Fuel Cost Share (No Profit)',
+            child: Builder(
+              builder: (context) {
+                final estimate = offerState.costShareEstimate;
+                final maxCap = estimate?.maxAllowedPerSeat ?? 100;
+                final recommended = estimate?.recommendedPerSeat ?? 0;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (estimate != null)
+                      Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(bottom: 10),
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: AppTheme.accentGreen.withOpacity(0.08),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                              color: AppTheme.accentGreen.withOpacity(0.25)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Estimated fuel split (${estimate.distanceKm.toStringAsFixed(1)} km ÷ ${offerState.seats + 1} riders): ₹${recommended.toStringAsFixed(0)}/seat',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: AppTheme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              'Max allowed cap: ₹${maxCap.toStringAsFixed(0)}/seat • Fuel sharing only, never commercial fare.',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: AppTheme.textSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              children: [
+                                ActionChip(
+                                  label: Text(
+                                    'Use ₹${recommended.toStringAsFixed(0)}',
+                                    style: const TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  onPressed: () {
+                                    _priceCtrl.text =
+                                        recommended.toStringAsFixed(0);
+                                    ref
+                                        .read(offerRideProvider.notifier)
+                                        .setPrice(recommended);
+                                  },
+                                ),
+                                ActionChip(
+                                  label: const Text(
+                                    'Free Ride (₹0)',
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  onPressed: () {
+                                    _priceCtrl.text = '0';
+                                    ref
+                                        .read(offerRideProvider.notifier)
+                                        .setPrice(0);
+                                  },
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    TextField(
+                      controller: _priceCtrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      onChanged: (v) {
+                        final parsed = double.tryParse(v);
+                        ref.read(offerRideProvider.notifier).setPrice(parsed);
+                      },
+                      decoration: InputDecoration(
+                        hintText:
+                            'Recommended ₹${recommended.toStringAsFixed(0)} (max ₹${maxCap.toStringAsFixed(0)})',
+                        prefixIcon: const Padding(
+                          padding: EdgeInsets.only(left: 12, right: 8),
+                          child: Text('₹',
+                              style: TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.textPrimary)),
+                        ),
+                        prefixIconConstraints:
+                            const BoxConstraints(minWidth: 0),
+                        filled: true,
+                        fillColor: AppTheme.background,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: const BorderSide(color: AppTheme.divider),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: const BorderSide(color: AppTheme.divider),
+                        ),
+                        focusedBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: const BorderSide(
+                              color: AppTheme.primary, width: 2),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
           ),
 
@@ -709,11 +1124,17 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
                     label: 'Duration',
                     value: offerState.selectedRoute?.duration ?? '—'),
                 _SummaryRow(
-                    label: 'Seats',
-                    value: '${offerState.seats}'),
+                    label: 'Schedule',
+                    value: offerState.isRecurring
+                        ? '${offerState.recurringDays.join(', ')} • ${_formatTime(offerState.departureTime)}'
+                        : _formatTime(offerState.departureTime)),
                 _SummaryRow(
-                    label: 'Price',
-                    value: offerState.pricePerSeat != null
+                    label: 'Seats',
+                    value: '${offerState.vehicleType == 'bike' ? 1 : offerState.seats}'),
+                _SummaryRow(
+                    label: 'Fuel Cost Share',
+                    value: (offerState.pricePerSeat != null &&
+                            offerState.pricePerSeat! > 0)
                         ? '₹${offerState.pricePerSeat!.toStringAsFixed(0)}/seat'
                         : 'Free'),
               ],

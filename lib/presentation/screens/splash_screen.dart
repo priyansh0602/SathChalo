@@ -44,17 +44,18 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
   }
 
   Future<void> _navigate() async {
-    await Future.delayed(const Duration(milliseconds: 2000));
+    final restoredFuture = ref.read(authProvider.notifier).restoreSession();
+    await Future.delayed(const Duration(milliseconds: 1600));
+    final profile = await restoredFuture;
     if (!mounted) return;
 
-    final profile = ref.read(authProvider);
-    if (profile != null && profile.isAadhaarVerified) {
+    if (profile != null &&
+        (profile.isVerifiedCommunityMember || profile.isAadhaarVerified)) {
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(builder: (_) => const HomeScreen()),
       );
     } else {
-      // If not logged in OR not verified, go to login (which handles Aadhaar now)
       Navigator.pushReplacement(
         context,
         MaterialPageRoute(builder: (_) => const LoginScreen()),
