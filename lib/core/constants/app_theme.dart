@@ -230,11 +230,21 @@ class AppTheme {
 
       chipTheme: ChipThemeData(
         backgroundColor: background,
-        selectedColor: primary,
-        labelStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+        selectedColor: accentGreen.withValues(alpha: 0.16),
+        checkmarkColor: const Color(0xFF0E6B2F),
+        labelStyle: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w600,
+          color: textPrimary,
+        ),
+        secondaryLabelStyle: const TextStyle(
+          fontSize: 12,
+          fontWeight: FontWeight.w700,
+          color: Color(0xFF0E6B2F),
+        ),
+        side: const BorderSide(color: divider),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(20),
-          side: const BorderSide(color: divider),
         ),
       ),
     );

@@ -11,7 +11,7 @@ abstract class RideRepository {
     required double pickupLng,
     required double dropoffLat,
     required double dropoffLng,
-    String vehicleType = 'car',
+    String vehicleType = 'all',
     int seatsNeeded = 1,
     DateTime? requestedTime,
     String? communityDomain,
@@ -51,6 +51,7 @@ abstract class RideRepository {
     required double dropoffLng,
     int seatsRequested = 1,
     String vehicleType = 'car',
+    ProfileModel? passengerProfile,
   });
 
   Future<bool> acceptBooking(String bookingId);
@@ -83,7 +84,7 @@ class RideRepositoryImpl implements RideRepository {
     required double pickupLng,
     required double dropoffLat,
     required double dropoffLng,
-    String vehicleType = 'car',
+    String vehicleType = 'all',
     int seatsNeeded = 1,
     DateTime? requestedTime,
     String? communityDomain,
@@ -99,51 +100,76 @@ class RideRepositoryImpl implements RideRepository {
 
     final candidateRides = <RideModel>[];
 
-    // 1. Try Supabase RPC (PostGIS spatial query)
+    // 1. Query Supabase pending/active rides directly and attach driver profiles
+    final seenIds = <String>{};
+    var supabaseOnline = false;
     try {
-      final serverResults = await _supabase.findMatchingRides(
-        pickupLat: pickupLat,
-        pickupLng: pickupLng,
-        dropoffLat: dropoffLat,
-        dropoffLng: dropoffLng,
-        radiusMeters: AppConstants.matchRadiusMeters,
-        vehicleType: vehicleType,
-        seatsNeeded: seatsNeeded,
-      );
-      candidateRides.addAll(serverResults);
+      final allRides = await _supabase.client
+          .from(AppConstants.ridesTable)
+          .select()
+          .inFilter('status', ['pending', 'active', 'in_progress'])
+          .order('created_at', ascending: false)
+          .limit(50);
+
+      supabaseOnline = true;
+      final parsedRides = <RideModel>[];
+      for (final item in (allRides as List)) {
+        final ride = RideModel.fromJson(item as Map<String, dynamic>);
+        if (seenIds.add(ride.id)) {
+          parsedRides.add(ride);
+        }
+      }
+
+      if (parsedRides.isNotEmpty) {
+        final profilesMap = await _supabase.getProfilesByIds(
+          parsedRides.map((r) => r.driverId).toList(),
+        );
+        for (final ride in parsedRides) {
+          final driverProfile = profilesMap[ride.driverId];
+          candidateRides.add(
+            driverProfile != null ? ride.copyWith(driver: driverProfile) : ride,
+          );
+        }
+      }
     } catch (_) {}
 
-    // 2. Try Supabase pending/active rides table if RPC returned empty
-    if (candidateRides.isEmpty) {
+    // 2. Also merge Supabase PostGIS RPC results if deployed (only when filtering single vehicle type)
+    if (vehicleType != 'all') {
       try {
-        final allRides = await _supabase.client
-            .from('rides')
-            .select('*, driver:profiles(*)')
-            .inFilter('status', ['pending', 'active'])
-            .limit(50);
-
-        candidateRides.addAll(
-          (allRides as List)
-              .map((e) => RideModel.fromJson(e as Map<String, dynamic>)),
+        final serverResults = await _supabase.findMatchingRides(
+          pickupLat: pickupLat,
+          pickupLng: pickupLng,
+          dropoffLat: dropoffLat,
+          dropoffLng: dropoffLng,
+          radiusMeters: AppConstants.matchRadiusMeters,
+          vehicleType: vehicleType,
+          seatsNeeded: seatsNeeded,
         );
+        supabaseOnline = true;
+        for (final ride in serverResults) {
+          if (seenIds.add(ride.id)) {
+            candidateRides.add(ride);
+          }
+        }
       } catch (_) {}
     }
 
-    // 3. Merge local created rides + seeded Jaipur demo rides for offline demo
-    final localRides = await _storage.loadLocalRides();
-    final seeded = _storage.seededJaipurRides(anchorTime: requestedTime);
-    final seenIds = candidateRides.map((r) => r.id).toSet();
-    for (final ride in [...localRides, ...seeded]) {
-      if (!seenIds.contains(ride.id)) {
-        candidateRides.add(ride);
-        seenIds.add(ride.id);
+    // 3. Only merge local / seeded Jaipur demo rides when offline (so fake demo rides
+    //    never masquerade as real drivers during live two-device testing).
+    if (!supabaseOnline) {
+      final localRides = await _storage.loadLocalRides();
+      final seeded = _storage.seededJaipurRides(anchorTime: requestedTime);
+      for (final ride in [...localRides, ...seeded]) {
+        if (seenIds.add(ride.id)) {
+          candidateRides.add(ride);
+        }
       }
     }
 
     // 4. Apply smart direction + 1.5 km corridor + ±15 min + women-only filters
     return candidateRides.where((ride) {
       if (ride.availableSeats < seatsNeeded) return false;
-      if (ride.vehicleType != vehicleType) return false;
+      if (vehicleType != 'all' && ride.vehicleType != vehicleType) return false;
 
       // Both rider and driver must be Aadhaar-verified women when either enables Women-Only Mode
       if (womenOnly) {
@@ -217,6 +243,10 @@ class RideRepositoryImpl implements RideRepository {
     final verifiedWomenOnly =
         isWomenOnly && (driverProfile?.isFemaleVerified ?? false);
     try {
+      if (driverProfile != null) {
+        await _supabase.ensureProfileExists(driverProfile);
+      }
+      await _supabase.cancelAllMyPreviousRides(driverId);
       final remote = await _supabase.createRide(
         driverId: driverId,
         originAddress: originAddress,
@@ -286,8 +316,12 @@ class RideRepositoryImpl implements RideRepository {
     required double dropoffLng,
     int seatsRequested = 1,
     String vehicleType = 'car',
+    ProfileModel? passengerProfile,
   }) async {
     try {
+      if (passengerProfile != null) {
+        await _supabase.ensureProfileExists(passengerProfile);
+      }
       return await _supabase.createBooking(
         rideId: rideId,
         passengerId: passengerId,

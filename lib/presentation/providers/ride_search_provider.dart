@@ -209,7 +209,7 @@ class RideSearchNotifier extends StateNotifier<RideSearchState> {
     }
   }
 
-  // ── Main search: find 400m corridor matching rides ─────────
+  // ── Main search: find 1.5 km corridor matching rides ───────
   Future<void> findRides() async {
     if (!state.canSearch) return;
     state = state.copyWith(isSearching: true, step: SearchStep.searching);

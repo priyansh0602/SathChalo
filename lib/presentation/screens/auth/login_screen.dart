@@ -178,17 +178,13 @@ class _LoginScreenState extends ConsumerState<LoginScreen>
                 // ─── Logo + Open Verified Badge ─────────────────────────
                 Row(
                   children: [
-                    Container(
-                      width: 54,
-                      height: 54,
-                      decoration: BoxDecoration(
-                        color: AppTheme.primary,
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: const Icon(
-                        Icons.directions_car_rounded,
-                        color: Colors.white,
-                        size: 28,
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: Image.asset(
+                        'assets/images/sathchalo_logo.png',
+                        width: 54,
+                        height: 54,
+                        fit: BoxFit.cover,
                       ),
                     ),
                     const SizedBox(width: 12),

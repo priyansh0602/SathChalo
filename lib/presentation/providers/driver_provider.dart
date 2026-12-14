@@ -116,6 +116,7 @@ class DriverNotifier extends StateNotifier<DriverState> {
   RealtimeChannel? _bookingChannel;
   Timer? _proximityCheckTimer;
   Timer? _passengersRefreshTimer;
+  Timer? _bookingsPollTimer;
   Timer? _deviationCheckTimer;
   final LatLng? Function() _getCurrentLocation;
   final String? Function() _getCurrentUserId;
@@ -130,22 +131,42 @@ class DriverNotifier extends StateNotifier<DriverState> {
   ) : super(const DriverState());
 
   void syncRide(Ride ride, [List<Map<String, dynamic>>? passengers]) {
+    final alreadySynced = state.activeRide?.id == ride.id;
+    if (alreadySynced) {
+      _loadBookings();
+      return;
+    }
+    _cleanupSubscriptions();
     state = state.copyWith(
       activeRide: ride,
       originAddress: ride.originAddress,
       destinationAddress: ride.destinationAddress,
       originLocation: LatLng(ride.origin.latitude, ride.origin.longitude),
-      destinationLocation: LatLng(ride.destination.latitude, ride.destination.longitude),
+      destinationLocation:
+          LatLng(ride.destination.latitude, ride.destination.longitude),
       availableSeats: ride.availableSeats,
       pricePerSeat: ride.pricePerSeat,
-      isOnRide: true,
-      passengersOnRoute: passengers ?? [],
+      isOnRide: ride.status == RideStatus.active,
+      passengersOnRoute: passengers ?? state.passengersOnRoute,
       step: DriverStep.activeRide,
     );
     _subscribeToBookings(ride.id);
+    _startBookingsPolling();
     _startDeviationCheck();
     _startPassengersRefresh(ride.id);
     _loadBookings();
+  }
+
+  void _startBookingsPolling() {
+    _bookingsPollTimer?.cancel();
+    _bookingsPollTimer =
+        Timer.periodic(const Duration(seconds: 3), (timer) async {
+      if (!mounted || state.activeRide == null) {
+        timer.cancel();
+        return;
+      }
+      await _loadBookings();
+    });
   }
 
   void _startPassengersRefresh(String rideId) {
@@ -301,8 +322,9 @@ class DriverNotifier extends StateNotifier<DriverState> {
         step: DriverStep.ridePublished,
       );
 
-      // Subscribe to incoming bookings
+      // Subscribe to incoming bookings + poll every 3s for multi-device sync
       _subscribeToBookings(ride.id);
+      _startBookingsPolling();
     } catch (e) {
       state = state.copyWith(
         isLoading: false,
@@ -312,6 +334,12 @@ class DriverNotifier extends StateNotifier<DriverState> {
   }
 
   void _subscribeToBookings(String rideId) {
+    if (_bookingChannel != null) {
+      try {
+        _db.removeChannel(_bookingChannel!);
+      } catch (_) {}
+      _bookingChannel = null;
+    }
     _bookingChannel = _db.subscribeToBookingUpdates(
       rideId: rideId,
       onUpdate: (bookingModel, deletedId) {
@@ -331,6 +359,8 @@ class DriverNotifier extends StateNotifier<DriverState> {
             state = state.copyWith(
                 rideBookings: [...state.rideBookings, booking]);
           }
+          // Refresh joined passenger profile details
+          _loadBookings();
         }
       },
     );
@@ -469,43 +499,59 @@ class DriverNotifier extends StateNotifier<DriverState> {
   // ── Verify OTP ─────────────────────────────────────────────
   Future<Map<String, dynamic>> verifyOtp(
       String bookingId, String otp) async {
+    final cleanOtp = otp.trim();
+    if (cleanOtp.length != 4) {
+      return {'success': false, 'message': 'Enter all 4 digits of OTP.'};
+    }
+
     if (!bookingId.startsWith('local_')) {
-      try {
-        return await _db.verifyOtpAndStart(
-          bookingId: bookingId,
-          otp: otp,
-        );
-      } catch (_) {}
+      final res = await _db.verifyOtpAndStart(
+        bookingId: bookingId,
+        otp: cleanOtp,
+      );
+      if (res['success'] == true) {
+        final updatedList = state.rideBookings
+            .map((b) => b.id == bookingId
+                ? b.copyWith(otpVerified: true, status: BookingStatus.inProgress)
+                : b)
+            .toList();
+        state = state.copyWith(rideBookings: updatedList);
+        await startRide();
+        await _loadBookings();
+      }
+      return res;
     }
 
     final local = await _storage.loadLocalBookings();
     final idx = local.indexWhere((b) => b.id == bookingId);
     if (idx >= 0) {
       final b = local[idx];
-      if (b.otp == otp) {
+      if (b.otp == cleanOtp) {
         await _updateLocalBookingStatus(
           bookingId,
           'in_progress',
           otpVerified: true,
         );
+        await startRide();
         await _loadBookings();
         return {'success': true, 'booking_id': bookingId};
       }
-      return {'success': false, 'message': 'Invalid OTP code'};
+      return {'success': false, 'message': 'Wrong OTP code.'};
     }
 
     final memMatch = state.rideBookings.where((b) => b.id == bookingId).toList();
-    if (memMatch.isNotEmpty && memMatch.first.otpCode == otp) {
+    if (memMatch.isNotEmpty && memMatch.first.otpCode == cleanOtp) {
       final updatedList = state.rideBookings
           .map((b) => b.id == bookingId
               ? b.copyWith(otpVerified: true, status: BookingStatus.inProgress)
               : b)
           .toList();
       state = state.copyWith(rideBookings: updatedList);
+      await startRide();
       return {'success': true, 'booking_id': bookingId};
     }
 
-    return {'success': false, 'message': 'Invalid OTP code'};
+    return {'success': false, 'message': 'Wrong OTP code.'};
   }
 
   // ── Check if driver is near pickup ─────────────────────────
@@ -518,9 +564,15 @@ class DriverNotifier extends StateNotifier<DriverState> {
   }
 
   // ── Start active ride ──────────────────────────────────────
-  void startRide() {
+  Future<void> startRide() async {
     state = state.copyWith(isOnRide: true, step: DriverStep.activeRide);
     _startDeviationCheck();
+    final rideId = state.activeRide?.id;
+    if (rideId != null && !rideId.startsWith('local_') && !rideId.startsWith('demo_')) {
+      try {
+        await _db.updateRideStatus(rideId: rideId, status: 'active');
+      } catch (_) {}
+    }
   }
 
   void _startDeviationCheck() {
@@ -548,6 +600,7 @@ class DriverNotifier extends StateNotifier<DriverState> {
   Future<void> endRide() async {
     if (state.activeRide == null) return;
     try {
+      await _db.completeBookingsForRide(state.activeRide!.id);
       await _db.updateRideStatus(
           rideId: state.activeRide!.id, status: 'completed');
     } catch (_) {}
@@ -560,6 +613,8 @@ class DriverNotifier extends StateNotifier<DriverState> {
       _db.removeChannel(_bookingChannel!);
       _bookingChannel = null;
     }
+    _bookingsPollTimer?.cancel();
+    _passengersRefreshTimer?.cancel();
     _proximityCheckTimer?.cancel();
     _deviationCheckTimer?.cancel();
   }

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
@@ -50,7 +51,12 @@ class MapsService {
     try {
       final hasPermission = await requestLocationPermission();
       if (!hasPermission) return null;
-      return await Geolocator.getLastKnownPosition();
+      final last = await Geolocator.getLastKnownPosition();
+      if (last == null) return null;
+      // Ignore stale fixes older than 3 minutes or very coarse (> 150 m)
+      final ageMinutes = DateTime.now().difference(last.timestamp).inMinutes;
+      if (ageMinutes > 3 || last.accuracy > 150) return null;
+      return last;
     } catch (_) {
       return null;
     }
@@ -64,21 +70,35 @@ class MapsService {
       final hasPermission = await requestLocationPermission();
       if (!hasPermission) return null;
 
+      final highSettings = (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+          ? AndroidSettings(
+              accuracy: LocationAccuracy.bestForNavigation,
+              forceLocationManager: false,
+              timeLimit: const Duration(seconds: 7),
+            )
+          : const LocationSettings(
+              accuracy: LocationAccuracy.best,
+              timeLimit: Duration(seconds: 7),
+            );
+
       try {
         return await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.best,
-            timeLimit: Duration(seconds: 8),
-          ),
+          locationSettings: highSettings,
         );
       } catch (_) {
-        // Fallback: medium accuracy or cached last known GPS fix (common indoors)
+        // Fallback: medium Fused accuracy or cached recent fix (common indoors)
         try {
           return await Geolocator.getCurrentPosition(
-            locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.medium,
-              timeLimit: Duration(seconds: 4),
-            ),
+            locationSettings: (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+                ? AndroidSettings(
+                    accuracy: LocationAccuracy.medium,
+                    forceLocationManager: false,
+                    timeLimit: const Duration(seconds: 4),
+                  )
+                : const LocationSettings(
+                    accuracy: LocationAccuracy.medium,
+                    timeLimit: Duration(seconds: 4),
+                  ),
           );
         } catch (_) {
           return await Geolocator.getLastKnownPosition();
@@ -90,18 +110,52 @@ class MapsService {
   }
 
   Stream<Position> getLocationStream() {
-    return Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 8, // meters
-      ),
-    );
+    final settings = (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+        ? AndroidSettings(
+            accuracy: LocationAccuracy.bestForNavigation,
+            distanceFilter: 6,
+            intervalDuration: const Duration(seconds: 2),
+            forceLocationManager: false,
+          )
+        : const LocationSettings(
+            accuracy: LocationAccuracy.high,
+            distanceFilter: 6,
+          );
+    return Geolocator.getPositionStream(locationSettings: settings);
   }
 
-  static final RegExp _plusCodePattern = RegExp(
-    r'^[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,4}$',
+  static const MethodChannel _nativeGeocoderChannel =
+      MethodChannel('com.sathchalo/geocoder');
+  final Map<String, String> _reverseGeocodeCache = {};
+  bool _googleGeocodeDisabled = false;
+  bool _googlePlacesQuotaHit = false;
+
+  static final RegExp _plusCodeTokenPattern = RegExp(
+    r'\b[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,4}\b,?\s*',
     caseSensitive: false,
   );
+  static final RegExp _pinCodePattern = RegExp(r'^\d{5,6}$');
+
+  /// Cleans Google formatted address by stripping Plus Codes, "Unnamed Road", pin codes, state, and "India".
+  static String cleanGoogleAddress(String raw, {int maxParts = 3}) {
+    final withoutPlusCodes = raw.replaceAll(_plusCodeTokenPattern, '');
+    final parts = withoutPlusCodes
+        .split(',')
+        .map((e) => e.trim())
+        .where((e) {
+          final lower = e.toLowerCase();
+          return e.isNotEmpty &&
+              lower != 'india' &&
+              lower != 'rajasthan' &&
+              lower != 'unnamed road' &&
+              lower != 'unnamed' &&
+              !_pinCodePattern.hasMatch(e) &&
+              !_plusCodeTokenPattern.hasMatch(e);
+        })
+        .toList();
+    if (parts.isEmpty) return '';
+    return parts.take(maxParts).join(', ');
+  }
 
   /// Formats Google Geocoding results to match Google Maps' clean street/place label
   /// (prefers specific street/premise/POI entries and strips Plus Codes / "India").
@@ -122,35 +176,40 @@ class MapsService {
     chosen ??= results.first as Map<String, dynamic>;
 
     final formatted = chosen['formatted_address']?.toString() ?? '';
-    final parts = formatted
-        .split(',')
-        .map((e) => e.trim())
-        .where((e) =>
-            e.isNotEmpty &&
-            e.toLowerCase() != 'india' &&
-            !_plusCodePattern.hasMatch(e))
-        .toList();
-    if (parts.isNotEmpty) {
-      return parts.take(3).join(', ');
-    }
-    return '';
+    return cleanGoogleAddress(formatted, maxParts: 3);
   }
 
-  // ─── Reverse Geocoding (Google Places Nearby + Geocoding -> Nominatim) ──
+  // ─── Reverse Geocoding (Native Google Play / Google Geocoding -> Places -> OSM) ──
   Future<String> reverseGeocode(double lat, double lng) async {
+    final cacheKey = '${lat.toStringAsFixed(4)},${lng.toStringAsFixed(4)}';
+    final cached = _reverseGeocodeCache[cacheKey];
+    if (cached != null && cached.isNotEmpty) {
+      return cached;
+    }
+
     final googleKey = AppConstants.googleMapsApiKey;
-    if (googleKey.isNotEmpty) {
-      final results = await Future.wait<String?>([
-        _googleNearbyPlaceLabel(lat, lng, googleKey),
-        _googleGeocodeLabel(lat, lng, googleKey),
-      ]);
-      final nearby = results[0];
-      final geocode = results[1];
-      if (nearby != null && nearby.isNotEmpty) {
-        return nearby;
-      }
+    if (googleKey.isNotEmpty && !_googleGeocodeDisabled) {
+      final geocode = await _googleGeocodeLabel(lat, lng, googleKey);
       if (geocode != null && geocode.isNotEmpty) {
+        _reverseGeocodeCache[cacheKey] = geocode;
         return geocode;
+      }
+    }
+
+    // Native Google Play Services Geocoder on Android (exact Google Maps labels, zero HTTP API quota)
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      final nativeLabel = await _nativeAndroidReverseGeocode(lat, lng);
+      if (nativeLabel != null && nativeLabel.isNotEmpty) {
+        _reverseGeocodeCache[cacheKey] = nativeLabel;
+        return nativeLabel;
+      }
+    }
+
+    if (googleKey.isNotEmpty && !_googlePlacesQuotaHit) {
+      final nearby = await _googleNearbyPlaceLabel(lat, lng, googleKey);
+      if (nearby != null && nearby.isNotEmpty) {
+        _reverseGeocodeCache[cacheKey] = nearby;
+        return nearby;
       }
     }
 
@@ -293,17 +352,19 @@ class MapsService {
     }
 
     try {
+      final bias = biasLocation ??
+          const LatLng(AppConstants.defaultLat, AppConstants.defaultLng);
+      final minLng = _round3(bias.longitude - 0.35);
+      final minLat = _round3(bias.latitude - 0.35);
+      final maxLng = _round3(bias.longitude + 0.35);
+      final maxLat = _round3(bias.latitude + 0.35);
       final queryParams = <String, String>{
         'q': trimmed,
         'limit': '8',
         'lang': 'en',
-        if (biasLocation != null) ...{
-          'lat': _round3(biasLocation.latitude).toString(),
-          'lon': _round3(biasLocation.longitude).toString(),
-        } else ...{
-          'lat': _round3(AppConstants.defaultLat).toString(),
-          'lon': _round3(AppConstants.defaultLng).toString(),
-        },
+        'lat': _round3(bias.latitude).toString(),
+        'lon': _round3(bias.longitude).toString(),
+        if (components.contains('in')) 'bbox': '$minLng,$minLat,$maxLng,$maxLat',
       };
       final uri =
           Uri.parse(AppConstants.photonBaseUrl).replace(queryParameters: queryParams);
@@ -315,10 +376,20 @@ class MapsService {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         final features = json['features'] as List? ?? [];
         final results = features
+            .where((f) {
+              if (!components.contains('in')) return true;
+              final cc = ((f as Map<String, dynamic>)['properties']
+                      as Map<String, dynamic>?)?['countrycode']
+                  ?.toString()
+                  .toUpperCase();
+              return cc == null || cc == 'IN';
+            })
             .map((f) =>
                 PlaceSuggestion.fromPhotonFeature(f as Map<String, dynamic>))
             .where((s) => s.location != null && s.mainText.isNotEmpty)
             .toList();
+        results.sort((a, b) => calculateDistance(bias, a.location!)
+            .compareTo(calculateDistance(bias, b.location!)));
         addUnique(results);
       }
     } catch (_) {}
@@ -392,7 +463,7 @@ class MapsService {
     final query = suggestion?.fullText ?? queryOrId;
     if (query.trim().isEmpty) return null;
 
-    if (googleKey.isNotEmpty) {
+    if (googleKey.isNotEmpty && !_googleGeocodeDisabled) {
       try {
         final uri = Uri.parse(
           'https://maps.googleapis.com/maps/api/geocode/json'
@@ -403,10 +474,12 @@ class MapsService {
             .timeout(const Duration(seconds: 6));
         if (response.statusCode == 200) {
           final json = jsonDecode(response.body) as Map<String, dynamic>;
+          final status = json['status']?.toString() ?? '';
+          if (status == 'REQUEST_DENIED') {
+            _googleGeocodeDisabled = true;
+          }
           final results = json['results'] as List?;
-          if (json['status'] == 'OK' &&
-              results != null &&
-              results.isNotEmpty) {
+          if (status == 'OK' && results != null && results.isNotEmpty) {
             final loc = (results.first as Map<String, dynamic>)['geometry']
                 ?['location'] as Map<String, dynamic>?;
             final lat = (loc?['lat'] as num?)?.toDouble();
@@ -419,7 +492,22 @@ class MapsService {
       } catch (_) {}
     }
 
-    final results = await getPlaceSuggestions(input: query);
+    // Native Android Google Play Services Geocoder (accurate & free)
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      final nativeCoord = await _nativeAndroidGeocodeAddress(query);
+      if (nativeCoord != null) return nativeCoord;
+      if (suggestion != null && suggestion.mainText.trim().isNotEmpty) {
+        final shortCoord = await _nativeAndroidGeocodeAddress(
+          '${suggestion.mainText}, Jaipur, India',
+        );
+        if (shortCoord != null) return shortCoord;
+      }
+    }
+
+    final cleanFallbackQuery = (suggestion?.mainText.trim().isNotEmpty == true)
+        ? '${suggestion!.mainText.trim()}, Jaipur'
+        : query;
+    final results = await getPlaceSuggestions(input: cleanFallbackQuery);
     if (results.isNotEmpty && results.first.location != null) {
       return results.first.location;
     }
@@ -471,7 +559,7 @@ class MapsService {
                 'Content-Type': 'application/json',
                 'X-Goog-Api-Key': googleKey,
                 'X-Goog-FieldMask':
-                    'routes.distanceMeters,routes.duration,routes.description,routes.polyline.encodedPolyline',
+                    'routes.distanceMeters,routes.duration,routes.description,routes.polyline.encodedPolyline,routes.legs.steps.distanceMeters,routes.legs.steps.navigationInstruction,routes.legs.steps.startLocation,routes.legs.steps.endLocation',
               },
               body: jsonEncode(body),
             )
@@ -499,6 +587,7 @@ class MapsService {
         '${AppConstants.osrmBaseUrl}/'
         '$oLng,$oLat;$dLng,$dLat'
         '?alternatives=${alternatives > 1 ? 'true' : 'false'}'
+        '&steps=true'
         '&overview=full'
         '&geometries=polyline',
       );
@@ -641,7 +730,27 @@ class MapsService {
     return calculateDistance(point, center) <= radiusMeters;
   }
 
-  // ─── 1.5 km Corridor + Same-Direction Check ──────────────────────────────
+  // ─── 1.5 km Corridor + Same-Direction Check ────────────────────────────
+  double minDistanceToRouteMeters({
+    required LatLng point,
+    required List<LatLng> polylinePoints,
+  }) {
+    if (polylinePoints.isEmpty) return double.infinity;
+    if (polylinePoints.length == 1) {
+      return calculateDistance(point, polylinePoints.first);
+    }
+    double best = double.infinity;
+    for (int i = 0; i < polylinePoints.length - 1; i++) {
+      final d = _distanceToSegment(
+        point,
+        polylinePoints[i],
+        polylinePoints[i + 1],
+      );
+      if (d < best) best = d;
+    }
+    return best;
+  }
+
   int? nearestSegmentIndex({
     required LatLng point,
     required List<LatLng> polylinePoints,
@@ -676,8 +785,8 @@ class MapsService {
         null;
   }
 
-  /// Checks that both pickup and dropoff are within [radiusMeters] AND
-  /// pickup occurs before (or at the same segment as) dropoff along the route.
+  /// Checks that both pickup and dropoff are within [radiusMeters] of any point
+  /// on the path AND pickup occurs before dropoff along the route direction.
   bool isDirectionCompatible({
     required LatLng pickup,
     required LatLng dropoff,
@@ -698,12 +807,31 @@ class MapsService {
     if (pickupIdx == null || dropoffIdx == null) return false;
     if (pickupIdx < dropoffIdx) return true;
     if (pickupIdx == dropoffIdx) {
-      // On single-segment fallback routes, compare distance from segment start
       final segStart = polylinePoints[pickupIdx];
-      return calculateDistance(segStart, pickup) <
-          calculateDistance(segStart, dropoff);
+      final segEnd = polylinePoints[pickupIdx + 1];
+      return _projectFractionOnSegment(pickup, segStart, segEnd) <
+          _projectFractionOnSegment(dropoff, segStart, segEnd);
     }
     return false;
+  }
+
+  double _projectFractionOnSegment(LatLng p, LatLng a, LatLng b) {
+    final double lat1 = a.latitude * pi / 180;
+    final double lat2 = b.latitude * pi / 180;
+    final double latP = p.latitude * pi / 180;
+
+    final double x1 = a.longitude * cos(lat1);
+    final double y1 = a.latitude;
+    final double x2 = b.longitude * cos(lat2);
+    final double y2 = b.latitude;
+    final double xP = p.longitude * cos(latP);
+    final double yP = p.latitude;
+
+    final double dx = x2 - x1;
+    final double dy = y2 - y1;
+    if (dx == 0 && dy == 0) return 0.0;
+    return (((xP - x1) * dx + (yP - y1) * dy) / (dx * dx + dy * dy))
+        .clamp(0.0, 1.0);
   }
 
   double _distanceToSegment(LatLng p, LatLng a, LatLng b) {
@@ -736,6 +864,31 @@ class MapsService {
         p.latitude, p.longitude, closestLat, closestLng);
   }
 
+  Future<String?> _nativeAndroidReverseGeocode(double lat, double lng) async {
+    try {
+      final raw = await _nativeGeocoderChannel
+          .invokeMethod<String>('reverseGeocode', {'lat': lat, 'lng': lng})
+          .timeout(const Duration(seconds: 4));
+      if (raw == null || raw.trim().isEmpty) return null;
+      final cleaned = cleanGoogleAddress(raw, maxParts: 3);
+      return cleaned.isNotEmpty ? cleaned : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<LatLng?> _nativeAndroidGeocodeAddress(String query) async {
+    try {
+      final raw = await _nativeGeocoderChannel
+          .invokeMapMethod<String, dynamic>('geocodeAddress', {'query': query})
+          .timeout(const Duration(seconds: 4));
+      final lat = (raw?['lat'] as num?)?.toDouble();
+      final lng = (raw?['lng'] as num?)?.toDouble();
+      if (lat != null && lng != null) return LatLng(lat, lng);
+    } catch (_) {}
+    return null;
+  }
+
   Future<String?> _googleGeocodeLabel(
       double lat, double lng, String googleKey) async {
     try {
@@ -748,8 +901,14 @@ class MapsService {
       final response = await http.get(url).timeout(const Duration(seconds: 6));
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
-        if (json['status'] != 'OK') {
-          debugPrint('Google Geocoding status: ${json['status']}');
+        final status = json['status']?.toString() ?? '';
+        if (status == 'REQUEST_DENIED') {
+          _googleGeocodeDisabled = true;
+          debugPrint('Google Geocoding status: $status');
+          return null;
+        }
+        if (status != 'OK') {
+          debugPrint('Google Geocoding status: $status');
           return null;
         }
         final results = json['results'] as List?;
@@ -792,6 +951,10 @@ class MapsService {
           )
           .timeout(const Duration(seconds: 5));
 
+      if (response.statusCode == 429 || response.statusCode == 403) {
+        _googlePlacesQuotaHit = true;
+        return null;
+      }
       if (response.statusCode == 200) {
         final json = jsonDecode(response.body) as Map<String, dynamic>;
         final places = json['places'] as List?;
@@ -803,17 +966,12 @@ class MapsService {
           final shortAddr =
               p['shortFormattedAddress']?.toString().trim() ?? '';
           if (name.isNotEmpty) {
-            if (shortAddr.isNotEmpty &&
-                !shortAddr.toLowerCase().contains(name.toLowerCase())) {
-              final area = shortAddr
-                  .split(',')
-                  .map((e) => e.trim())
-                  .where((e) => e.isNotEmpty && !_plusCodePattern.hasMatch(e))
-                  .take(2)
-                  .join(', ');
-              return area.isNotEmpty ? '$name, $area' : name;
+            final cleanArea = cleanGoogleAddress(shortAddr, maxParts: 2);
+            if (cleanArea.isNotEmpty &&
+                !cleanArea.toLowerCase().contains(name.toLowerCase())) {
+              return '$name, $cleanArea';
             }
-            return shortAddr.isNotEmpty ? shortAddr : name;
+            return cleanArea.isNotEmpty ? cleanArea : name;
           }
         }
       }

@@ -54,7 +54,11 @@ class _MapPickerScreenState extends ConsumerState<MapPickerScreen> {
         current ??
         const LatLng(AppConstants.defaultLat, AppConstants.defaultLng);
 
-    if (widget.initialAddress != null && widget.initialAddress!.isNotEmpty) {
+    if (widget.initialAddress != null &&
+        widget.initialAddress!.isNotEmpty &&
+        widget.initialAddress != 'Current Location' &&
+        !widget.initialAddress!.startsWith('Detecting') &&
+        !widget.initialAddress!.startsWith('Finding')) {
       _pinnedAddress = widget.initialAddress!;
       _searchCtrl.text = widget.initialAddress!;
     } else {
@@ -108,10 +112,20 @@ class _MapPickerScreenState extends ConsumerState<MapPickerScreen> {
 
   Future<void> _selectSuggestion(PlaceSuggestion suggestion) async {
     FocusScope.of(context).unfocus();
+    setState(() => _isSearching = true);
     final maps = ref.read(mapsServiceProvider);
     final latLng = suggestion.location ??
         await maps.getPlaceLatLng(suggestion.placeId, suggestion: suggestion);
-    if (latLng == null || !mounted) return;
+    if (!mounted) return;
+    setState(() => _isSearching = false);
+    if (latLng == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not locate that address. Try another or drag map pin.'),
+        ),
+      );
+      return;
+    }
 
     _ignoreNextMove = true;
     setState(() {
@@ -120,7 +134,7 @@ class _MapPickerScreenState extends ConsumerState<MapPickerScreen> {
       _searchCtrl.text = suggestion.fullText;
       _suggestions = [];
     });
-    _mapCtrl?.move(latLng, 16);
+    _mapCtrl?.move(latLng, 16.5);
   }
 
   void _onMapTap(LatLng point) {

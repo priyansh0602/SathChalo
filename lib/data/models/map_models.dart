@@ -132,6 +132,77 @@ class PlaceSuggestion {
   }
 }
 
+class RouteStep {
+  final String instruction;
+  final String maneuver;
+  final int distanceMeters;
+  final LatLng? startLocation;
+  final LatLng? endLocation;
+
+  const RouteStep({
+    required this.instruction,
+    this.maneuver = '',
+    this.distanceMeters = 0,
+    this.startLocation,
+    this.endLocation,
+  });
+
+  factory RouteStep.fromGoogleStep(Map<String, dynamic> json) {
+    final nav = json['navigationInstruction'] as Map<String, dynamic>? ?? {};
+    final start =
+        (json['startLocation'] as Map<String, dynamic>?)?['latLng']
+            as Map<String, dynamic>?;
+    final end =
+        (json['endLocation'] as Map<String, dynamic>?)?['latLng']
+            as Map<String, dynamic>?;
+    return RouteStep(
+      instruction: nav['instructions']?.toString().trim() ?? '',
+      maneuver: nav['maneuver']?.toString().trim() ?? '',
+      distanceMeters: (json['distanceMeters'] as num?)?.round() ?? 0,
+      startLocation: (start != null &&
+              start['latitude'] != null &&
+              start['longitude'] != null)
+          ? LatLng(
+              (start['latitude'] as num).toDouble(),
+              (start['longitude'] as num).toDouble(),
+            )
+          : null,
+      endLocation: (end != null &&
+              end['latitude'] != null &&
+              end['longitude'] != null)
+          ? LatLng(
+              (end['latitude'] as num).toDouble(),
+              (end['longitude'] as num).toDouble(),
+            )
+          : null,
+    );
+  }
+
+  factory RouteStep.fromOsrmStep(Map<String, dynamic> json) {
+    final man = json['maneuver'] as Map<String, dynamic>? ?? {};
+    final type = man['type']?.toString() ?? '';
+    final mod = man['modifier']?.toString() ?? '';
+    final road = json['name']?.toString().trim() ?? '';
+    final loc = man['location'] as List?;
+    LatLng? start;
+    if (loc != null && loc.length >= 2) {
+      start = LatLng((loc[1] as num).toDouble(), (loc[0] as num).toDouble());
+    }
+    final action = type == 'arrive'
+        ? 'Arrive at destination'
+        : type == 'depart'
+            ? 'Head ${mod.isNotEmpty ? mod : 'straight'}'
+            : '${type.isNotEmpty ? '${type[0].toUpperCase()}${type.substring(1)}' : 'Continue'} $mod'.trim();
+    final instr = road.isNotEmpty && type != 'arrive' ? '$action onto $road' : action;
+    return RouteStep(
+      instruction: instr,
+      maneuver: mod.isNotEmpty ? mod.toUpperCase() : type.toUpperCase(),
+      distanceMeters: (json['distance'] as num?)?.round() ?? 0,
+      startLocation: start,
+    );
+  }
+}
+
 class RouteOption {
   final int index;
   final String summary;
@@ -141,6 +212,7 @@ class RouteOption {
   final String duration;
   final int distanceValue;
   final int durationValue;
+  final List<RouteStep> steps;
 
   RouteOption({
     required this.index,
@@ -151,6 +223,7 @@ class RouteOption {
     required this.duration,
     required this.distanceValue,
     required this.durationValue,
+    this.steps = const [],
   });
 
   factory RouteOption.fromOsrmRoute(Map<String, dynamic> json, int index) {
@@ -160,9 +233,18 @@ class RouteOption {
 
     final legs = json['legs'] as List?;
     String summary = '';
+    final parsedSteps = <RouteStep>[];
     if (legs != null && legs.isNotEmpty) {
-      final legSummary = (legs.first as Map<String, dynamic>)['summary']?.toString() ?? '';
+      final firstLeg = legs.first as Map<String, dynamic>;
+      final legSummary = firstLeg['summary']?.toString() ?? '';
       summary = legSummary.trim();
+      final rawSteps = firstLeg['steps'] as List? ?? [];
+      for (final s in rawSteps) {
+        if (s is Map<String, dynamic>) {
+          final step = RouteStep.fromOsrmStep(s);
+          if (step.instruction.isNotEmpty) parsedSteps.add(step);
+        }
+      }
     }
     if (summary.isEmpty) {
       summary = index == 0 ? 'Fastest route' : 'Alternate route ${index + 1}';
@@ -177,6 +259,7 @@ class RouteOption {
       duration: formatDuration(durSeconds),
       distanceValue: distMeters,
       durationValue: durSeconds,
+      steps: parsedSteps,
     );
   }
 
@@ -194,6 +277,19 @@ class RouteOption {
         ? rawDesc
         : (index == 0 ? 'Fastest route' : 'Alternate route ${index + 1}');
 
+    final parsedSteps = <RouteStep>[];
+    final legs = json['legs'] as List? ?? [];
+    for (final leg in legs) {
+      if (leg is! Map<String, dynamic>) continue;
+      final rawSteps = leg['steps'] as List? ?? [];
+      for (final s in rawSteps) {
+        if (s is Map<String, dynamic>) {
+          final step = RouteStep.fromGoogleStep(s);
+          if (step.instruction.isNotEmpty) parsedSteps.add(step);
+        }
+      }
+    }
+
     return RouteOption(
       index: index,
       summary: summary,
@@ -203,6 +299,39 @@ class RouteOption {
       duration: formatDuration(durSeconds),
       distanceValue: distMeters,
       durationValue: durSeconds,
+      steps: parsedSteps,
+    );
+  }
+
+  /// Resolves the next human-readable in-app navigation instruction from [currentPos].
+  static RouteStep resolveNextStep({
+    required LatLng currentPos,
+    required List<RouteStep> steps,
+    required LatLng target,
+    required String targetLabel,
+  }) {
+    const distanceCalc = Distance();
+    if (steps.isNotEmpty) {
+      int closestIdx = 0;
+      double bestDist = double.infinity;
+      for (int i = 0; i < steps.length; i++) {
+        final anchor = steps[i].startLocation ?? steps[i].endLocation;
+        if (anchor == null) continue;
+        final d = distanceCalc.as(LengthUnit.Meter, currentPos, anchor);
+        if (d < bestDist) {
+          bestDist = d;
+          closestIdx = i;
+        }
+      }
+      final chosenIdx =
+          (bestDist < 35 && closestIdx + 1 < steps.length) ? closestIdx + 1 : closestIdx;
+      return steps[chosenIdx];
+    }
+    final rem = distanceCalc.as(LengthUnit.Meter, currentPos, target).round();
+    return RouteStep(
+      instruction: 'Follow highlighted route to $targetLabel',
+      maneuver: 'STRAIGHT',
+      distanceMeters: rem,
     );
   }
 

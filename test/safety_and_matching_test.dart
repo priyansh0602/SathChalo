@@ -74,6 +74,45 @@ void main() {
       );
     });
 
+    test('matches pickup ~900 m left and dropoff ~900 m right of path (within 1.5 km)', () {
+      const straightPath = [
+        LatLng(26.9000, 75.8000),
+        LatLng(26.9200, 75.8000),
+      ];
+      // At ~26.91N, +/-0.0090 deg lon is ~893 m perpendicular from the route.
+      expect(
+        maps.isDirectionCompatible(
+          pickup: const LatLng(26.9050, 75.7910), // ~893m left
+          dropoff: const LatLng(26.9150, 75.8090), // ~893m right, further along
+          polylinePoints: straightPath,
+        ),
+        isTrue,
+      );
+      expect(
+        maps.minDistanceToRouteMeters(
+          point: const LatLng(26.9050, 75.7910),
+          polylinePoints: straightPath,
+        ),
+        lessThan(1500.0),
+      );
+    });
+
+    test('rejects rider ~2.2 km off the path (outside 1.5 km corridor)', () {
+      const straightPath = [
+        LatLng(26.9000, 75.8000),
+        LatLng(26.9200, 75.8000),
+      ];
+      // +0.0220 deg lon at 26.91N is ~2183 m perpendicular from the route.
+      expect(
+        maps.isDirectionCompatible(
+          pickup: const LatLng(26.9050, 75.8220),
+          dropoff: const LatLng(26.9150, 75.8000),
+          polylinePoints: straightPath,
+        ),
+        isFalse,
+      );
+    });
+
     test('rejects reverse-direction request (dropoff before pickup)', () {
       expect(
         maps.isDirectionCompatible(
@@ -274,6 +313,11 @@ void main() {
         },
       ]);
       expect(clean, 'Plot 14, Mahal Road, Sitapura');
+      expect(
+        MapsService.cleanGoogleAddress(
+            'QVHG+M77 Poornima University, Vidhani, Jaipur, India'),
+        'Poornima University, Vidhani, Jaipur',
+      );
     });
   });
 

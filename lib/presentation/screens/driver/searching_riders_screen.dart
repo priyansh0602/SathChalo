@@ -109,130 +109,258 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
     final bottom = MediaQuery.of(context).padding.bottom;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF0A0A0A),
+      backgroundColor: AppTheme.background,
       body: SafeArea(
         child: FadeTransition(
           opacity: _fadeAnim,
-          child: SingleChildScrollView(
-            padding: EdgeInsets.fromLTRB(20, 16, 20, bottom + 16),
-            child: Column(
-              children: [
-                // ── Top Row ──
-                Row(
+          child: LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              padding: EdgeInsets.fromLTRB(20, 16, 20, bottom + 16),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minHeight: (constraints.maxHeight - bottom - 32).clamp(0.0, double.infinity),
+                ),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    GestureDetector(
-                      onTap: () => Navigator.pop(context),
-                      child: Container(
-                        width: 40,
-                        height: 40,
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.06),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(Icons.arrow_back_rounded,
-                            color: Colors.white, size: 20),
-                      ),
-                    ),
-                    const Spacer(),
-                    _liveBadge(),
-                  ],
-                ),
-                const SizedBox(height: 40),
-
-                // ── Radar Animation ──
-                _buildRadar(),
-                const SizedBox(height: 28),
-
-                // ── Searching text ──
-                Text(
-                  'Searching for riders${'.' * _dotCount}',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 24,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.5,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Community members within 1.5 km of your route can join',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.4),
-                    fontSize: 13,
-                  ),
-                ),
-                const SizedBox(height: 32),
-
-                // ── Route Summary Card ──
-                _routeSummaryCard(),
-                const SizedBox(height: 16),
-
-                // ── Stats Row ──
-                Row(
-                  children: [
-                    _statChip(
-                      icon: Icons.people_alt_rounded,
-                      label: 'Nearby',
-                      value: '${driverState.passengersOnRoute.length}',
-                      color: AppTheme.accentBlue,
-                    ),
-                    const SizedBox(width: 10),
-                    _statChip(
-                      icon: Icons.notifications_active_rounded,
-                      label: 'Requests',
-                      value: '$pendingCount',
-                      color: AppTheme.warningYellow,
-                    ),
-                    const SizedBox(width: 10),
-                    _statChip(
-                      icon: Icons.check_circle_rounded,
-                      label: 'Confirmed',
-                      value: '$acceptedCount',
-                      color: AppTheme.accentGreen,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 16),
-
-                // ── Pending Notification (if any) ──
-                if (pendingCount > 0)
-                  _pendingBanner(pendingCount),
-                if (pendingCount > 0)
-                  const SizedBox(height: 16),
-
-                // ── View Dashboard Button ──
-                SizedBox(
-                  width: double.infinity,
-                  height: 56,
-                  child: ElevatedButton(
-                    onPressed: _navigateToDashboard,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppTheme.accentGreen,
-                      foregroundColor: Colors.black,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      elevation: 0,
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
+                    // ── Top Row ──
+                    Row(
                       children: [
-                        const Icon(Icons.dashboard_rounded, size: 20),
-                        const SizedBox(width: 8),
-                        Text(
-                          pendingCount > 0
-                              ? 'View Requests ($pendingCount)'
-                              : 'Open Ride Dashboard',
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
+                        GestureDetector(
+                          onTap: () => Navigator.pop(context),
+                          child: Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              shape: BoxShape.circle,
+                              boxShadow: AppTheme.cardShadow,
+                            ),
+                            child: const Icon(Icons.arrow_back_rounded,
+                                color: AppTheme.textPrimary, size: 20),
                           ),
                         ),
+                        const Spacer(),
+                        _liveBadge(),
                       ],
                     ),
-                  ),
+
+                    // ── Centered Main Body ──
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 20),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          // ── Incoming Requests FIRST (immediately visible without scrolling) ──
+                          if (pendingCount > 0) ...[
+                            _pendingBanner(pendingCount),
+                            const SizedBox(height: 12),
+                            ...driverState.rideBookings
+                                .where((b) => b.isPending)
+                                .map((b) {
+                              final maps = ref.read(mapsServiceProvider);
+                              final pts = maps.decodePolyline(widget.ride.routePolyline);
+                              final distM = maps.minDistanceToRouteMeters(
+                                point: b.pickupLocation,
+                                polylinePoints: pts,
+                              );
+                              final distLabel = distM.isFinite
+                                  ? '${distM.round()}m from your route'
+                                  : 'Along your route';
+                              return Container(
+                                margin: const EdgeInsets.only(bottom: 10),
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(16),
+                                  boxShadow: AppTheme.cardShadow,
+                                  border: Border.all(
+                                      color: AppTheme.accentGreen.withValues(alpha: 0.45)),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            b.passengerName ?? 'Rider Request',
+                                            style: const TextStyle(
+                                              color: AppTheme.textPrimary,
+                                              fontWeight: FontWeight.w800,
+                                              fontSize: 15,
+                                            ),
+                                          ),
+                                        ),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 8, vertical: 3),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFFE6F7ED),
+                                            borderRadius: BorderRadius.circular(8),
+                                          ),
+                                          child: Text(
+                                            distLabel,
+                                            style: const TextStyle(
+                                              color: Color(0xFF0E6B2F),
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      '${b.pickupAddress} → ${b.dropoffAddress}',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: AppTheme.textSecondary,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 12),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: OutlinedButton(
+                                            onPressed: () => ref
+                                                .read(driverProvider.notifier)
+                                                .rejectBooking(b.id),
+                                            style: OutlinedButton.styleFrom(
+                                              minimumSize: const Size(0, 44),
+                                              foregroundColor: AppTheme.errorRed,
+                                              side: const BorderSide(
+                                                  color: AppTheme.errorRed),
+                                            ),
+                                            child: const Text('Decline'),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 10),
+                                        Expanded(
+                                          flex: 2,
+                                          child: ElevatedButton(
+                                            onPressed: () async {
+                                              await ref
+                                                  .read(driverProvider.notifier)
+                                                  .acceptBooking(b.id);
+                                              if (mounted) _navigateToDashboard();
+                                            },
+                                            style: ElevatedButton.styleFrom(
+                                              minimumSize: const Size(0, 44),
+                                              backgroundColor: AppTheme.accentGreen,
+                                              foregroundColor: Colors.white,
+                                            ),
+                                            child: const Text(
+                                              'Accept & Pick Up',
+                                              style: TextStyle(fontWeight: FontWeight.w700),
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }),
+                            const SizedBox(height: 16),
+                          ] else ...[
+                            // ── Radar Animation ──
+                            _buildRadar(),
+                            const SizedBox(height: 22),
+
+                            // ── Searching text ──
+                            Text(
+                              'Searching for riders${'.' * _dotCount}',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: AppTheme.textPrimary,
+                                fontSize: 23,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.5,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            const Text(
+                              'Passengers within 1.5 km of every point on your route can join',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: AppTheme.textSecondary,
+                                fontSize: 13,
+                              ),
+                            ),
+                            const SizedBox(height: 24),
+                          ],
+
+                          // ── Route Summary Card ──
+                          _routeSummaryCard(),
+                          const SizedBox(height: 14),
+
+                          // ── Stats Row ──
+                          Row(
+                            children: [
+                              _statChip(
+                                icon: Icons.people_alt_rounded,
+                                label: 'Nearby',
+                                value: '${driverState.passengersOnRoute.length}',
+                                color: AppTheme.accentBlue,
+                              ),
+                              const SizedBox(width: 10),
+                              _statChip(
+                                icon: Icons.notifications_active_rounded,
+                                label: 'Requests',
+                                value: '$pendingCount',
+                                color: AppTheme.warningYellow,
+                              ),
+                              const SizedBox(width: 10),
+                              _statChip(
+                                icon: Icons.check_circle_rounded,
+                                label: 'Confirmed',
+                                value: '$acceptedCount',
+                                color: AppTheme.accentGreen,
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+
+                    // ── View Dashboard Button ──
+                    SizedBox(
+                      width: double.infinity,
+                      height: 54,
+                      child: ElevatedButton(
+                        onPressed: _navigateToDashboard,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: AppTheme.primary,
+                          foregroundColor: Colors.white,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          elevation: 0,
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Icons.dashboard_rounded, size: 20),
+                            const SizedBox(width: 8),
+                            Text(
+                              pendingCount > 0
+                                  ? 'View Requests ($pendingCount)'
+                                  : 'Open Ride Dashboard',
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ),
@@ -310,7 +438,7 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
                   color: AppTheme.accentGreen,
                 ),
                 child: const Icon(Icons.wifi_tethering_rounded,
-                    color: Colors.black, size: 24),
+                    color: Colors.white, size: 24),
               ),
             ],
           ),
@@ -324,9 +452,9 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
-        color: AppTheme.accentGreen.withValues(alpha: 0.1),
+        color: const Color(0xFFE6F7ED),
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: AppTheme.accentGreen.withValues(alpha: 0.3)),
+        border: Border.all(color: AppTheme.accentGreen.withValues(alpha: 0.4)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -343,9 +471,9 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
           const Text(
             'RIDE LIVE',
             style: TextStyle(
-              color: AppTheme.accentGreen,
+              color: Color(0xFF0E6B2F),
               fontSize: 11,
-              fontWeight: FontWeight.w700,
+              fontWeight: FontWeight.w800,
               letterSpacing: 0.5,
             ),
           ),
@@ -360,9 +488,10 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.04),
+        color: Colors.white,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+        border: Border.all(color: AppTheme.divider),
+        boxShadow: AppTheme.cardShadow,
       ),
       child: Row(
         children: [
@@ -382,7 +511,7 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
               Container(
                 width: 2,
                 height: 28,
-                color: Colors.white.withValues(alpha: 0.1),
+                color: AppTheme.divider,
               ),
               Container(
                 width: 12,
@@ -405,9 +534,9 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
                 Text(
                   ride.originAddress,
                   style: const TextStyle(
-                    color: Colors.white,
+                    color: AppTheme.textPrimary,
                     fontSize: 14,
-                    fontWeight: FontWeight.w600,
+                    fontWeight: FontWeight.w700,
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -415,9 +544,10 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
                 const SizedBox(height: 18),
                 Text(
                   ride.destinationAddress,
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.55),
+                  style: const TextStyle(
+                    color: AppTheme.textSecondary,
                     fontSize: 14,
+                    fontWeight: FontWeight.w500,
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -434,7 +564,7 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
                 padding: const EdgeInsets.symmetric(
                     horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
-                  color: AppTheme.accentGreen.withValues(alpha: 0.1),
+                  color: const Color(0xFFE6F7ED),
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: Row(
@@ -444,14 +574,14 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
                       ride.vehicleType == 'bike'
                           ? Icons.two_wheeler_rounded
                           : Icons.directions_car_rounded,
-                      color: AppTheme.accentGreen,
+                      color: const Color(0xFF0E6B2F),
                       size: 15,
                     ),
                     const SizedBox(width: 5),
                     Text(
                       '${ride.availableSeats} seat${ride.availableSeats != 1 ? 's' : ''}',
                       style: const TextStyle(
-                        color: AppTheme.accentGreen,
+                        color: Color(0xFF0E6B2F),
                         fontSize: 12,
                         fontWeight: FontWeight.w700,
                       ),
@@ -464,8 +594,8 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
                 ride.pricePerSeat != null && ride.pricePerSeat! > 0
                     ? '₹${ride.pricePerSeat!.toStringAsFixed(0)}/seat'
                     : 'Free ride',
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.4),
+                style: const TextStyle(
+                  color: AppTheme.textSecondary,
                   fontSize: 12,
                   fontWeight: FontWeight.w600,
                 ),
@@ -488,9 +618,10 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 14),
         decoration: BoxDecoration(
-          color: color.withValues(alpha: 0.06),
+          color: Colors.white,
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: color.withValues(alpha: 0.12)),
+          border: Border.all(color: AppTheme.divider),
+          boxShadow: AppTheme.cardShadow,
         ),
         child: Column(
           children: [
@@ -498,8 +629,8 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
             const SizedBox(height: 6),
             Text(
               value,
-              style: TextStyle(
-                color: color,
+              style: const TextStyle(
+                color: AppTheme.textPrimary,
                 fontSize: 20,
                 fontWeight: FontWeight.w800,
               ),
@@ -507,10 +638,10 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
             const SizedBox(height: 2),
             Text(
               label,
-              style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.35),
-                fontSize: 10,
-                fontWeight: FontWeight.w500,
+              style: const TextStyle(
+                color: AppTheme.textSecondary,
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
               ),
             ),
           ],
@@ -524,10 +655,9 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: AppTheme.warningYellow.withValues(alpha: 0.08),
+        color: const Color(0xFFFFF8E1),
         borderRadius: BorderRadius.circular(14),
-        border:
-            Border.all(color: AppTheme.warningYellow.withValues(alpha: 0.25)),
+        border: Border.all(color: AppTheme.warningYellow.withValues(alpha: 0.45)),
       ),
       child: Row(
         children: [
@@ -535,11 +665,11 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
             width: 40,
             height: 40,
             decoration: BoxDecoration(
-              color: AppTheme.warningYellow.withValues(alpha: 0.15),
+              color: AppTheme.warningYellow.withValues(alpha: 0.18),
               shape: BoxShape.circle,
             ),
             child: const Icon(Icons.person_add_alt_1_rounded,
-                color: AppTheme.warningYellow, size: 20),
+                color: AppTheme.warning, size: 20),
           ),
           const SizedBox(width: 12),
           Expanded(
@@ -549,16 +679,16 @@ class _SearchingRidersScreenState extends ConsumerState<SearchingRidersScreen>
                 Text(
                   '$count new ride request${count > 1 ? 's' : ''}!',
                   style: const TextStyle(
-                    color: Colors.white,
+                    color: AppTheme.textPrimary,
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
                 const SizedBox(height: 2),
-                Text(
-                  'Open dashboard to accept or decline',
+                const Text(
+                  'Tap Accept & Pick Up below to share live location',
                   style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.4),
+                    color: AppTheme.textSecondary,
                     fontSize: 11,
                   ),
                 ),

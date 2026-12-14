@@ -249,7 +249,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 latLng.latitude,
                 latLng.longitude,
               );
-        if (movedMeters > 20) {
+        if (movedMeters > 45) {
           ref.read(searchProvider.notifier).initPickupFromLocation(latLng);
         }
       }

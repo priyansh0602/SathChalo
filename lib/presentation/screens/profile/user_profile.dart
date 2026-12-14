@@ -51,13 +51,18 @@ class _UserProfileScreenState extends ConsumerState<UserProfileScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) => AlertDialog(
+          backgroundColor: Colors.white,
           title: const Text('Add Trusted Contact',
-              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 17)),
+              style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 17,
+                  color: AppTheme.textPrimary)),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
                 controller: nameCtrl,
+                style: const TextStyle(color: AppTheme.textPrimary),
                 decoration: const InputDecoration(
                   labelText: 'Contact Name',
                   hintText: 'e.g. Sunita Sharma',
@@ -66,6 +71,7 @@ class _UserProfileScreenState extends ConsumerState<UserProfileScreen> {
               const SizedBox(height: 10),
               TextField(
                 controller: phoneCtrl,
+                style: const TextStyle(color: AppTheme.textPrimary),
                 keyboardType: TextInputType.phone,
                 maxLength: 10,
                 inputFormatters: [FilteringTextInputFormatter.digitsOnly],
@@ -78,6 +84,9 @@ class _UserProfileScreenState extends ConsumerState<UserProfileScreen> {
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
                 value: relation,
+                dropdownColor: Colors.white,
+                style: const TextStyle(
+                    color: AppTheme.textPrimary, fontSize: 14),
                 decoration: const InputDecoration(labelText: 'Relation'),
                 items: const [
                   DropdownMenuItem(value: 'Family', child: Text('Family')),
@@ -424,7 +433,7 @@ class _UserProfileScreenState extends ConsumerState<UserProfileScreen> {
                       ),
                       Switch.adaptive(
                         value: profile.trustedCircleOnly,
-                        activeColor: AppTheme.accentGreen,
+                        activeTrackColor: AppTheme.accentGreen,
                         onChanged: (val) => ref
                             .read(authProvider.notifier)
                             .updateCommunitySettings(trustedCircleOnly: val),
@@ -434,13 +443,34 @@ class _UserProfileScreenState extends ConsumerState<UserProfileScreen> {
                   const SizedBox(height: 10),
                   Wrap(
                     spacing: 8,
-                    runSpacing: 6,
+                    runSpacing: 8,
                     children: circleOptions.map((tag) {
                       final active = profile.circleTags.contains(tag);
                       return FilterChip(
-                        label: Text(tag, style: const TextStyle(fontSize: 12)),
+                        label: Text(
+                          tag,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight:
+                                active ? FontWeight.w700 : FontWeight.w600,
+                            color: active
+                                ? const Color(0xFF0E6B2F)
+                                : AppTheme.textPrimary,
+                          ),
+                        ),
                         selected: active,
-                        selectedColor: AppTheme.accentGreen.withOpacity(0.18),
+                        backgroundColor: AppTheme.background,
+                        selectedColor: const Color(0xFFE6F7ED),
+                        checkmarkColor: const Color(0xFF0E6B2F),
+                        side: BorderSide(
+                          color: active
+                              ? AppTheme.accentGreen
+                              : AppTheme.divider,
+                          width: active ? 1.5 : 1.0,
+                        ),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(20),
+                        ),
                         onSelected: (sel) {
                           final updated = [...profile.circleTags];
                           if (sel && !updated.contains(tag)) {
@@ -744,6 +774,7 @@ class _TextField extends StatelessWidget {
   Widget build(BuildContext context) {
     return TextField(
       controller: ctrl,
+      style: const TextStyle(color: AppTheme.textPrimary),
       decoration: InputDecoration(
         hintText: hint,
         labelText: label,

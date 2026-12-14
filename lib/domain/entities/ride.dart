@@ -114,6 +114,7 @@ class Booking extends Equatable {
   final String rideId;
   final String passengerId;
   final String? passengerName;
+  final String? passengerPhone;
   final double? passengerRating;
   final String pickupAddress;
   final String dropoffAddress;
@@ -131,6 +132,7 @@ class Booking extends Equatable {
     required this.rideId,
     required this.passengerId,
     this.passengerName,
+    this.passengerPhone,
     this.passengerRating,
     required this.pickupAddress,
     required this.dropoffAddress,
@@ -149,13 +151,14 @@ class Booking extends Equatable {
   bool get isActive => status == BookingStatus.inProgress;
 
   @override
-  List<Object?> get props => [id, rideId, passengerId, status];
+  List<Object?> get props => [id, rideId, passengerId, status, otpVerified];
 
   Booking copyWith({
     String? id,
     String? rideId,
     String? passengerId,
     String? passengerName,
+    String? passengerPhone,
     double? passengerRating,
     String? pickupAddress,
     String? dropoffAddress,
@@ -173,6 +176,7 @@ class Booking extends Equatable {
       rideId: rideId ?? this.rideId,
       passengerId: passengerId ?? this.passengerId,
       passengerName: passengerName ?? this.passengerName,
+      passengerPhone: passengerPhone ?? this.passengerPhone,
       passengerRating: passengerRating ?? this.passengerRating,
       pickupAddress: pickupAddress ?? this.pickupAddress,
       dropoffAddress: dropoffAddress ?? this.dropoffAddress,

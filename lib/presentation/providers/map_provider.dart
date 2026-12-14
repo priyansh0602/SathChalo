@@ -225,6 +225,10 @@ class MapNotifier extends StateNotifier<MapState> {
     _locationService.requestLocationPermission();
     _locationSub?.cancel();
     _locationSub = _locationService.getLocationStream().listen((pos) async {
+      final liveLatLng = LatLng(pos.latitude, pos.longitude);
+      if (mounted) {
+        state = state.copyWith(currentLocation: liveLatLng);
+      }
       final activeDriverId = driverId ?? _db.currentUserId;
       if (activeDriverId == null) return;
       try {
@@ -265,6 +269,83 @@ class MapNotifier extends StateNotifier<MapState> {
     final updated = state.markers.where((m) => m.id != 'user_location').toList()
       ..add(marker);
     state = state.copyWith(markers: updated);
+  }
+
+  /// Displays live navigation route from [driverPos] to [target] (passenger pickup or dropoff),
+  /// plus optional planned corridor and followed breadcrumb path like Uber/Ola.
+  void showLiveNavigationToTarget({
+    required LatLng driverPos,
+    required LatLng target,
+    required String targetTitle,
+    required String targetAddress,
+    List<LatLng>? routePoints,
+    List<LatLng>? plannedRoutePoints,
+    List<LatLng>? followedPoints,
+    bool isPickupLeg = true,
+    bool fitBounds = false,
+    bool followNavCamera = false,
+    double bearing = 0,
+  }) {
+    final linePoints =
+        (routePoints != null && routePoints.length >= 2) ? routePoints : [driverPos, target];
+
+    final navMarkers = <MapPinData>[
+      MapPinData(
+        id: 'live_driver_self',
+        point: driverPos,
+        hue: MapPinData.hueAzure,
+        rotation: bearing,
+        title: 'Your Live Location',
+      ),
+      MapPinData(
+        id: 'nav_target',
+        point: target,
+        hue: isPickupLeg ? MapPinData.hueGreen : MapPinData.hueRed,
+        title: targetTitle,
+        snippet: targetAddress,
+      ),
+    ];
+
+    final nextPolylines = <MapPolylineData>[
+      if (plannedRoutePoints != null && plannedRoutePoints.length >= 2)
+        MapPolylineData(
+          id: 'planned_corridor',
+          points: plannedRoutePoints,
+          color: const Color(0x5564748B),
+          width: 4,
+        ),
+      if (followedPoints != null && followedPoints.length >= 2)
+        MapPolylineData(
+          id: 'followed_trail',
+          points: followedPoints,
+          color: const Color(0xFF0E6B2F),
+          width: 6,
+        ),
+      MapPolylineData(
+        id: 'live_nav_route',
+        points: linePoints,
+        color: isPickupLeg ? const Color(0xFF2563EB) : AppTheme.accentGreen,
+        width: 7,
+      ),
+    ];
+
+    state = state.copyWith(
+      currentLocation: driverPos,
+      markers: navMarkers,
+      polylines: nextPolylines,
+    );
+
+    if (!state.isMapReady) return;
+    if (followNavCamera && !fitBounds) {
+      state.mapController?.followNavigation(
+        driverPos,
+        bearing: bearing,
+        zoom: 17.0,
+        tilt: 42.0,
+      );
+    } else if (fitBounds) {
+      state.mapController?.fitPoints([...linePoints, driverPos, target], padding: 64);
+    }
   }
 
   @override

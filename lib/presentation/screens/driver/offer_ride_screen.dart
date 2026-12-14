@@ -1,12 +1,9 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:latlong2/latlong.dart';
-import '../../../core/constants/app_constants.dart';
 import '../../../core/constants/app_theme.dart';
 import '../../../data/models/map_models.dart';
 import '../../providers/app_providers.dart';
-import '../../widgets/map_widget.dart';
 import '../../widgets/safety_panel.dart';
 import '../common/map_picker_screen.dart';
 import '../driver/searching_riders_screen.dart';
@@ -19,10 +16,9 @@ class OfferRideScreen extends ConsumerStatefulWidget {
 }
 
 class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
-  AppMapController? _mapCtrl;
   Timer? _searchDebounce;
 
-  // Step: 0=origin, 1=destination, 2=route, 3=details, 4=confirm
+  // Step: 0=origin, 1=destination, 3=ride details (auto-picks fastest route)
   int _step = 0;
 
   final _originCtrl = TextEditingController();
@@ -130,7 +126,14 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
         s.location ?? await maps.getPlaceLatLng(s.placeId, suggestion: s);
     if (!mounted) return;
     setState(() => _suggestions = []);
-    if (latLng == null) return;
+    if (latLng == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not locate that place. Try Pin on Map.'),
+        ),
+      );
+      return;
+    }
 
     if (_isSearchingOrigin) {
       _originCtrl.text = s.fullText;
@@ -150,21 +153,23 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
     final search = ref.read(searchProvider);
     if (search.pickupLatLng == null || search.dropoffLatLng == null) return;
 
-    setState(() => _step = 2);
+    setState(() => _isLoadingSuggestions = true);
 
     await ref.read(offerRideProvider.notifier).fetchRoutes(
           origin: search.pickupLatLng!,
           destination: search.dropoffLatLng!,
         );
 
+    if (!mounted) return;
     final offerState = ref.read(offerRideProvider);
-    if (offerState.selectedRoute != null && _mapCtrl != null) {
-      final maps = ref.read(mapsServiceProvider);
-      final points =
-          maps.decodePolyline(offerState.selectedRoute!.encodedPolyline);
-      if (points.isNotEmpty) {
-        _mapCtrl!.fitPoints(points, padding: 48);
+    setState(() {
+      _isLoadingSuggestions = false;
+      if (offerState.selectedRoute != null) {
+        _step = 3;
       }
+    });
+    if (offerState.selectedRoute == null) {
+      _showSnack(offerState.error ?? 'Could not calculate route. Try again.');
     }
   }
 
@@ -344,7 +349,9 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: AppTheme.textPrimary),
           onPressed: () {
-            if (_step > 0) {
+            if (_step >= 3) {
+              setState(() => _step = 0);
+            } else if (_step > 0) {
               setState(() => _step--);
             } else {
               Navigator.pop(context);
@@ -362,14 +369,12 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
       body: Column(
         children: [
           // Step progress
-          _StepIndicator(currentStep: _step, totalSteps: 4),
+          _StepIndicator(currentStep: _step >= 3 ? 1 : 0, totalSteps: 2),
 
           Expanded(
-            child: _step <= 1
+            child: _step < 3
                 ? _buildLocationInputStep(search)
-                : _step == 2
-                    ? _buildRouteSelectionStep(offerState, search)
-                    : _buildDetailsStep(offerState),
+                : _buildDetailsStep(offerState),
           ),
         ],
       ),
@@ -549,7 +554,7 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
                   shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(14)),
                 ),
-                child: const Text('See Route Options',
+                child: const Text('Continue',
                     style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w700,
@@ -588,123 +593,6 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
               )),
         ],
       ),
-    );
-  }
-
-  Widget _buildRouteSelectionStep(
-      OfferRideState offerState, SearchState search) {
-    return Column(
-      children: [
-        // Map
-        SizedBox(
-          height: 220,
-          child: MapWidget(
-            initialPosition: search.pickupLatLng ??
-                const LatLng(AppConstants.defaultLat, AppConstants.defaultLng),
-            zoom: 12,
-            onMapCreated: (ctrl) {
-              _mapCtrl = ctrl;
-              if (offerState.selectedRoute != null) {
-                final maps = ref.read(mapsServiceProvider);
-                final points = maps
-                    .decodePolyline(offerState.selectedRoute!.encodedPolyline);
-                if (points.isNotEmpty) {
-                  ctrl.fitPoints(points, padding: 40);
-                }
-              }
-            },
-            polylines: offerState.selectedRoute != null
-                ? [
-                    MapPolylineData(
-                      id: 'offer_route',
-                      color: AppTheme.primary,
-                      width: 5,
-                      points: ref
-                          .read(mapsServiceProvider)
-                          .decodePolyline(
-                              offerState.selectedRoute!.encodedPolyline),
-                    ),
-                  ]
-                : [],
-            markers: [
-              if (search.pickupLatLng != null)
-                MapPinData(
-                  id: 'origin',
-                  point: search.pickupLatLng!,
-                  hue: MapPinData.hueGreen,
-                  title: 'Start',
-                ),
-              if (search.dropoffLatLng != null)
-                MapPinData(
-                  id: 'dest',
-                  point: search.dropoffLatLng!,
-                  hue: MapPinData.hueRed,
-                  title: 'Destination',
-                ),
-            ],
-          ),
-        ),
-
-        // Route options
-        Expanded(
-          child: offerState.isLoading
-              ? const Center(
-                  child: CircularProgressIndicator(
-                      strokeWidth: 2.5, color: AppTheme.primary))
-              : offerState.routeOptions.isEmpty
-                  ? const Center(child: Text('No routes found'))
-                  : ListView.builder(
-                      padding: const EdgeInsets.all(16),
-                      itemCount: offerState.routeOptions.length,
-                      itemBuilder: (_, i) {
-                        final route = offerState.routeOptions[i];
-                        final isSelected =
-                            offerState.selectedRoute == route;
-                        return _RouteOptionCard(
-                          route: route,
-                          isSelected: isSelected,
-                          index: i,
-                          onTap: () {
-                            ref
-                                .read(offerRideProvider.notifier)
-                                .selectRoute(route);
-                            // Update map polyline
-                            final maps = ref.read(mapsServiceProvider);
-                            final points =
-                                maps.decodePolyline(route.encodedPolyline);
-                            if (points.isNotEmpty && _mapCtrl != null) {
-                              _mapCtrl!.fitPoints(points, padding: 40);
-                            }
-                          },
-                        );
-                      },
-                    ),
-        ),
-
-        // Next button
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 28),
-          child: SizedBox(
-            width: double.infinity,
-            height: 54,
-            child: ElevatedButton(
-              onPressed: offerState.selectedRoute != null
-                  ? () => setState(() => _step = 3)
-                  : null,
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.primary,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
-              ),
-              child: const Text('Choose this Route',
-                  style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white)),
-            ),
-          ),
-        ),
-      ],
     );
   }
 
@@ -1179,114 +1067,6 @@ class _OfferRideScreenState extends ConsumerState<OfferRideScreen> {
     final m = dt.minute.toString().padLeft(2, '0');
     final ampm = dt.hour < 12 ? 'AM' : 'PM';
     return '$h:$m $ampm';
-  }
-}
-
-// ─── Route Option Card ────────────────────────────────────────────────────────
-class _RouteOptionCard extends StatelessWidget {
-  final RouteOption route;
-  final bool isSelected;
-  final int index;
-  final VoidCallback onTap;
-
-  const _RouteOptionCard({
-    required this.route,
-    required this.isSelected,
-    required this.index,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final labels = ['Fastest', 'Scenic', 'Alternative'];
-
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: isSelected ? AppTheme.primary.withOpacity(0.05) : Colors.white,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: isSelected ? AppTheme.primary : AppTheme.divider,
-            width: isSelected ? 2 : 1,
-          ),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 40,
-              height: 40,
-              decoration: BoxDecoration(
-                color: isSelected ? AppTheme.primary : AppTheme.background,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              alignment: Alignment.center,
-              child: Text(
-                '${index + 1}',
-                style: TextStyle(
-                    fontWeight: FontWeight.w800,
-                    fontSize: 16,
-                    color: isSelected ? Colors.white : AppTheme.textPrimary),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Text(
-                        index < labels.length ? labels[index] : 'Route ${index + 1}',
-                        style: const TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 14,
-                            color: AppTheme.textPrimary),
-                      ),
-                      if (index == 0) ...[
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 6, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: AppTheme.accent.withOpacity(0.12),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text('Recommended',
-                              style: TextStyle(
-                                  fontSize: 10,
-                                  color: AppTheme.accent,
-                                  fontWeight: FontWeight.w600)),
-                        ),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '${route.duration} • ${route.distance}',
-                    style: const TextStyle(
-                        fontSize: 12, color: AppTheme.textSecondary),
-                  ),
-                  if (route.summary.isNotEmpty)
-                    Text(
-                      'Via ${route.summary}',
-                      style: const TextStyle(
-                          fontSize: 11, color: AppTheme.textSecondary),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                ],
-              ),
-            ),
-            if (isSelected)
-              const Icon(Icons.check_circle_rounded,
-                  color: AppTheme.primary, size: 22),
-          ],
-        ),
-      ),
-    );
   }
 }
 

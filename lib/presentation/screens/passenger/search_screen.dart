@@ -137,7 +137,21 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   Future<void> _onSuggestionSelected(PlaceSuggestion suggestion) async {
     await ref.read(searchProvider.notifier).selectSuggestion(suggestion);
+    if (!mounted) return;
     final state = ref.read(searchProvider);
+    final selectedLatLng =
+        state.isSearchingPickup ? state.pickupLatLng : state.dropoffLatLng;
+    final expectedText = suggestion.fullText;
+    final resolvedText =
+        state.isSearchingPickup ? state.pickupAddress : state.dropoffAddress;
+    if (selectedLatLng == null || resolvedText != expectedText) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not locate that place. Try Pin on Map.'),
+        ),
+      );
+      return;
+    }
 
     if (state.isSearchingPickup) {
       _pickupCtrl.text = suggestion.fullText;

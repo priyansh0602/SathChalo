@@ -313,10 +313,11 @@ class RideModel {
       routePolyline: json['route_polyline'] as String? ?? '',
       availableSeats: json['available_seats'] as int? ?? 0,
       totalSeats: json['total_seats'] as int? ?? 1,
-      departureTime: DateTime.tryParse(
-            json['departure_time'] as String? ?? '',
-          ) ??
-          DateTime.now(),
+      departureTime: (DateTime.tryParse(
+                json['departure_time'] as String? ?? '',
+              ) ??
+              DateTime.now())
+          .toLocal(),
       status: json['status'] as String? ?? 'pending',
       pricePerSeat: (json['price_per_seat'] as num?)?.toDouble(),
       notes: json['notes'] as String?,
@@ -326,14 +327,16 @@ class RideModel {
           ? rawDays.map((e) => e.toString()).toList()
           : const [],
       communityDomain: json['community_domain'] as String?,
-      isWomenOnly: json['is_women_only'] as bool? ?? false,
+      isWomenOnly: (json['is_women_only'] as bool?) ??
+          (json['notes']?.toString().contains('[WOMEN_ONLY]') ?? false),
       driver: json['driver'] != null
           ? ProfileModel.fromJson(json['driver'] as Map<String, dynamic>)
           : null,
-      createdAt: DateTime.tryParse(
-            json['created_at'] as String? ?? '',
-          ) ??
-          DateTime.now(),
+      createdAt: (DateTime.tryParse(
+                json['created_at'] as String? ?? '',
+              ) ??
+              DateTime.now())
+          .toLocal(),
     );
   }
 
@@ -538,13 +541,13 @@ class BookingModel {
       seatsRequested: json['seats_requested'] as int? ?? 1,
       vehicleType: json['vehicle_type'] as String? ?? 'car',
       requestedAt: json['requested_at'] != null
-          ? DateTime.parse(json['requested_at'] as String)
+          ? DateTime.tryParse(json['requested_at'] as String)?.toLocal()
           : null,
       acceptedAt: json['accepted_at'] != null
-          ? DateTime.parse(json['accepted_at'] as String)
+          ? DateTime.tryParse(json['accepted_at'] as String)?.toLocal()
           : null,
       completedAt: json['completed_at'] != null
-          ? DateTime.parse(json['completed_at'] as String)
+          ? DateTime.tryParse(json['completed_at'] as String)?.toLocal()
           : null,
       passenger: json['passenger'] != null
           ? ProfileModel.fromJson(json['passenger'] as Map<String, dynamic>)
@@ -580,6 +583,8 @@ class BookingModel {
     bool? otpVerified,
     DateTime? acceptedAt,
     DateTime? completedAt,
+    ProfileModel? passenger,
+    RideModel? ride,
   }) {
     return BookingModel(
       id: id,
@@ -599,8 +604,8 @@ class BookingModel {
       requestedAt: requestedAt,
       acceptedAt: acceptedAt ?? this.acceptedAt,
       completedAt: completedAt ?? this.completedAt,
-      passenger: passenger,
-      ride: ride,
+      passenger: passenger ?? this.passenger,
+      ride: ride ?? this.ride,
     );
   }
 
@@ -620,6 +625,7 @@ class BookingModel {
       rideId: rideId,
       passengerId: passengerId,
       passengerName: passenger?.fullName,
+      passengerPhone: passenger?.phone,
       passengerRating: passenger?.rating,
       pickupAddress: pickupAddress,
       dropoffAddress: dropoffAddress,

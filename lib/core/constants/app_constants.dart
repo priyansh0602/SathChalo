@@ -34,7 +34,7 @@ class AppConstants {
 
   // App
   static const String appName = 'SathChalo';
-  static const double matchRadiusMeters = 1500.0; // ~1.5 km corridor
+  static const double matchRadiusMeters = 1500.0; // 1.5 km corridor along every route point
   static const int matchTimeWindowMinutes = 15; // +/- 15 minutes
   static const int otpLength = 4;
   static const int locationHeartbeatSeconds = 3;

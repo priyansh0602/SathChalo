@@ -35,6 +35,30 @@ class AppMapController {
     } catch (_) {}
   }
 
+  /// Smooth in-app turn-by-turn navigation camera (tilted & oriented along heading).
+  Future<void> followNavigation(
+    LatLng target, {
+    double bearing = 0,
+    double zoom = 17.0,
+    double tilt = 42.0,
+  }) async {
+    _currentZoom = zoom;
+    final ctrl = _googleCtrl;
+    if (ctrl == null) return;
+    try {
+      await ctrl.animateCamera(
+        gmaps.CameraUpdate.newCameraPosition(
+          gmaps.CameraPosition(
+            target: gmaps.LatLng(target.latitude, target.longitude),
+            bearing: bearing,
+            tilt: tilt,
+            zoom: zoom,
+          ),
+        ),
+      );
+    } catch (_) {}
+  }
+
   Future<void> fitPoints(
     List<LatLng> points, {
     double padding = 64,

@@ -38,7 +38,9 @@ class BookingRequestCard extends StatelessWidget {
                 ),
                 child: Center(
                   child: Text(
-                    (booking.passengerName ?? 'P').substring(0, 1).toUpperCase(),
+                    (booking.passengerName?.trim().isNotEmpty == true)
+                        ? booking.passengerName!.trim().substring(0, 1).toUpperCase()
+                        : 'P',
                     style: const TextStyle(
                       color: Colors.white,
                       fontWeight: FontWeight.w700,

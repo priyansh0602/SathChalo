@@ -399,7 +399,7 @@ class SearchState {
     this.suggestions = const [],
     this.isSearchingPickup = true,
     this.isLoading = false,
-    this.vehicleType = 'car',
+    this.vehicleType = 'all',
     this.seatsNeeded = 1,
     this.requestedTime,
     this.womenOnlyMode = false,
@@ -609,7 +609,7 @@ class RideResultsNotifier extends StateNotifier<RideResultsState> {
   Future<void> searchRides({
     required LatLng pickup,
     required LatLng dropoff,
-    String vehicleType = 'car',
+    String vehicleType = 'all',
     int seatsNeeded = 1,
     DateTime? requestedTime,
     String? communityDomain,
@@ -889,6 +889,7 @@ class OfferRideNotifier extends StateNotifier<OfferRideState> {
         destination: destination,
         alternatives: 3,
       );
+      routes.sort((a, b) => a.durationValue.compareTo(b.durationValue));
       final defaultRoute = routes.isNotEmpty ? routes.first : null;
       final estimate = defaultRoute != null
           ? FuelCostShare.calculate(
@@ -1077,6 +1078,7 @@ class PassengerBookingNotifier extends StateNotifier<PassengerBookingState> {
     required LatLng dropoffLatLng,
     int seatsRequested = 1,
     String vehicleType = 'car',
+    ProfileModel? passengerProfile,
   }) async {
     state = state.copyWith(isRequesting: true, error: null);
     try {
@@ -1091,6 +1093,7 @@ class PassengerBookingNotifier extends StateNotifier<PassengerBookingState> {
         dropoffLng: dropoffLatLng.longitude,
         seatsRequested: seatsRequested,
         vehicleType: vehicleType,
+        passengerProfile: passengerProfile,
       );
       state = state.copyWith(activeBooking: booking, isRequesting: false);
       _subscribeToBookingUpdates(passengerId);

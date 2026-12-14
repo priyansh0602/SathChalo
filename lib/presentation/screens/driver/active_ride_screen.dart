@@ -1,15 +1,19 @@
 // lib/presentation/screens/driver/active_ride_screen.dart
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
-import 'package:pin_code_fields/pin_code_fields.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../../../core/constants/app_theme.dart';
+import '../../../data/models/map_models.dart';
 import '../../../domain/entities/ride.dart';
 import '../../providers/app_providers.dart';
 import '../../providers/driver_provider.dart';
 import '../../providers/map_provider.dart';
 import '../../providers/safety_provider.dart';
+import '../../widgets/in_app_nav_card.dart';
 import '../../widgets/map_widget.dart';
 import '../../widgets/booking_request_card.dart';
 import '../../widgets/rating_dialog.dart';
@@ -24,20 +28,24 @@ class ActiveRideScreen extends ConsumerStatefulWidget {
   ConsumerState<ActiveRideScreen> createState() => _ActiveRideScreenState();
 }
 
-class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
-    with TickerProviderStateMixin {
-  late TabController _tabController;
+class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen> {
   Timer? _locationTimer;
+  StreamSubscription<Position>? _navLocationSub;
   MapNotifier? _mapNotifier;
-  bool _showOtpSheet = false;
-  String? _otpBookingId;
-  String _otpInput = '';
-  bool _verifyingOtp = false;
+  String? _lastNavKey;
+  LatLng? _lastRoutedFrom;
+  List<LatLng> _navRoutePoints = const [];
+  List<RouteStep> _navRouteSteps = const [];
+  final List<LatLng> _followedBreadcrumbPoints = [];
+  double? _liveDistanceMeters;
+  double _driverHeading = 0;
+  bool _inAppNavMode = true;
+  bool _hasStartedLocationUpload = false;
+  bool _hasFittedInitialRide = false;
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
     _mapNotifier = ref.read(mapProvider.notifier);
 
     final driverNotifier = ref.read(driverProvider.notifier);
@@ -49,11 +57,173 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
 
     if (widget.initialRide != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
         final ride = widget.initialRide!;
-        ref.read(driverProvider.notifier).syncRide(ride);
-        ref.read(mapProvider.notifier).showActiveRide(ride);
+        final current = ref.read(driverProvider);
+        if (current.activeRide?.id != ride.id) {
+          ref.read(driverProvider.notifier).syncRide(ride);
+        }
+        if (!_hasFittedInitialRide) {
+          _hasFittedInitialRide = true;
+          ref.read(mapProvider.notifier).showActiveRide(ride);
+        }
+        _ensureLiveTrackerStarted();
+        _refreshNavigationToTarget(fitBounds: true);
       });
     }
+  }
+
+  Future<void> _ensureLiveTrackerStarted() async {
+    final driverState = ref.read(driverProvider);
+    final ride = driverState.activeRide ?? widget.initialRide;
+    if (ride == null) return;
+
+    if (!_hasStartedLocationUpload) {
+      _hasStartedLocationUpload = true;
+      final profile = ref.read(authProvider);
+      _mapNotifier?.startLocationUpload(ride.id, driverId: profile?.id);
+    }
+
+    if (_navLocationSub != null) return;
+    try {
+      final maps = ref.read(mapsServiceProvider);
+      await maps.requestLocationPermission();
+      final pos = await maps.getCurrentPosition();
+      if (pos != null && mounted) {
+        _driverHeading = pos.heading;
+        _refreshNavigationToTarget(
+          driverPosOverride: LatLng(pos.latitude, pos.longitude),
+          fitBounds: true,
+        );
+      }
+      _navLocationSub = maps.getLocationStream().listen((pos) {
+        if (!mounted) return;
+        if (pos.heading.isFinite && pos.heading >= 0) {
+          _driverHeading = pos.heading;
+        }
+        _refreshNavigationToTarget(
+          driverPosOverride: LatLng(pos.latitude, pos.longitude),
+        );
+      }, onError: (_) {});
+    } catch (_) {}
+  }
+
+  ({
+    LatLng target,
+    String title,
+    String address,
+    bool isPickupLeg,
+    Booking? activeBooking,
+  })? _resolveCurrentTarget(DriverState state) {
+    final ride = state.activeRide ?? widget.initialRide;
+    if (ride == null) return null;
+    final accepted =
+        state.rideBookings.where((b) => b.isAccepted || b.isActive).toList();
+    if (accepted.isNotEmpty) {
+      final pickupPending = accepted.where((b) => !b.otpVerified).toList();
+      if (pickupPending.isNotEmpty) {
+        final b = pickupPending.first;
+        return (
+          target: b.pickupLocation,
+          title: 'Pick up ${b.passengerName ?? 'Passenger'}',
+          address: b.pickupAddress,
+          isPickupLeg: true,
+          activeBooking: b,
+        );
+      }
+      final dropoffLeg = accepted.first;
+      return (
+        target: dropoffLeg.dropoffLocation,
+        title: 'Drop off ${dropoffLeg.passengerName ?? 'Passenger'}',
+        address: dropoffLeg.dropoffAddress,
+        isPickupLeg: false,
+        activeBooking: dropoffLeg,
+      );
+    }
+    return (
+      target: ride.destination,
+      title: 'Destination',
+      address: ride.destinationAddress,
+      isPickupLeg: false,
+      activeBooking: null,
+    );
+  }
+
+  Future<void> _refreshNavigationToTarget({
+    LatLng? driverPosOverride,
+    bool fitBounds = false,
+  }) async {
+    if (!mounted) return;
+    final driverState = ref.read(driverProvider);
+    final info = _resolveCurrentTarget(driverState);
+    if (info == null) return;
+
+    final mapState = ref.read(mapProvider);
+    final driverPos = driverPosOverride ??
+        mapState.currentLocation ??
+        driverState.activeRide?.origin ??
+        widget.initialRide?.origin;
+    if (driverPos == null) return;
+
+    final maps = ref.read(mapsServiceProvider);
+    final distMeters = maps.calculateDistance(driverPos, info.target);
+    if (_followedBreadcrumbPoints.isEmpty ||
+        maps.calculateDistance(_followedBreadcrumbPoints.last, driverPos) >= 10) {
+      _followedBreadcrumbPoints.add(driverPos);
+    }
+    if (mounted) {
+      setState(() => _liveDistanceMeters = distMeters);
+    }
+
+    final navKey =
+        '${info.isPickupLeg}_${info.target.latitude.toStringAsFixed(5)}_${info.target.longitude.toStringAsFixed(5)}';
+    final movedMeters = _lastRoutedFrom == null
+        ? double.infinity
+        : maps.calculateDistance(driverPos, _lastRoutedFrom!);
+    final shouldFetchRoute =
+        _lastNavKey != navKey || movedMeters > 60 || _navRoutePoints.isEmpty;
+
+    if (shouldFetchRoute) {
+      _lastNavKey = navKey;
+      _lastRoutedFrom = driverPos;
+      try {
+        final routes = await maps.getRouteOptions(
+          origin: driverPos,
+          destination: info.target,
+          alternatives: 1,
+        );
+        if (routes.isNotEmpty && mounted) {
+          _navRoutePoints = routes.first.polylinePoints;
+          _navRouteSteps = routes.first.steps;
+        }
+      } catch (_) {}
+    }
+
+    if (!mounted) return;
+    final plannedPoly = driverState.activeRide?.routePolyline ??
+        widget.initialRide?.routePolyline ??
+        '';
+    final plannedPoints =
+        plannedPoly.isNotEmpty ? maps.decodePolyline(plannedPoly) : const <LatLng>[];
+
+    _mapNotifier?.showLiveNavigationToTarget(
+      driverPos: driverPos,
+      target: info.target,
+      targetTitle: info.title,
+      targetAddress: info.address,
+      routePoints: _navRoutePoints,
+      plannedRoutePoints: plannedPoints,
+      followedPoints: List<LatLng>.from(_followedBreadcrumbPoints),
+      isPickupLeg: info.isPickupLeg,
+      fitBounds: fitBounds || !_inAppNavMode || movedMeters == double.infinity,
+      followNavCamera: _inAppNavMode && !fitBounds,
+      bearing: _driverHeading,
+    );
+  }
+
+  void _toggleInAppNavMode() {
+    setState(() => _inAppNavMode = !_inAppNavMode);
+    _refreshNavigationToTarget(fitBounds: !_inAppNavMode);
   }
 
   void _startActiveSafetyAndLocation(Ride ride) {
@@ -84,30 +254,52 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
 
   @override
   void dispose() {
-    _tabController.dispose();
     _locationTimer?.cancel();
+    _navLocationSub?.cancel();
     _mapNotifier?.stopLocationUpload();
     super.dispose();
   }
 
-  Future<void> _verifyOtp(BuildContext context) async {
-    if (_otpBookingId == null || _otpInput.length != 4) return;
-    setState(() => _verifyingOtp = true);
+  Future<void> _callPassenger(String phone) async {
+    final cleaned = phone.replaceAll(RegExp(r'[^0-9+]'), '');
+    if (cleaned.isEmpty || phone.contains('•')) return;
+    final uri = Uri.parse('tel:$cleaned');
     try {
-      final result = await ref
-          .read(driverProvider.notifier)
-          .verifyOtp(_otpBookingId!, _otpInput);
-      if (result['success'] == true) {
-        setState(() => _showOtpSheet = false);
-        ref.read(driverProvider.notifier).startRide();
-        _showSuccessSnack(context, 'OTP verified! Ride started 🚗');
-      } else {
-        _showErrorSnack(context, result['message'] ?? 'Invalid OTP');
+      await launchUrl(uri);
+    } catch (_) {
+      if (mounted) {
+        _showErrorSnack(context, 'Could not launch phone dialer');
       }
-    } catch (e) {
-      _showErrorSnack(context, 'Verification failed');
-    } finally {
-      setState(() => _verifyingOtp = false);
+    }
+  }
+
+  Future<void> _openOtpModal(Booking booking) async {
+    final verified = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _OtpVerificationSheet(
+        passengerName: booking.passengerName ?? 'Passenger',
+        onVerify: (code) =>
+            ref.read(driverProvider.notifier).verifyOtp(booking.id, code),
+      ),
+    );
+
+    if (verified == true && mounted) {
+      // Wait for modal route reverse-transition frame before mutating parent map & safety state
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (!mounted) return;
+      _navRoutePoints = const [];
+      _lastNavKey = null;
+      await _refreshNavigationToTarget(fitBounds: true);
+      final ride = ref.read(driverProvider).activeRide;
+      if (ride != null && mounted) {
+        _startActiveSafetyAndLocation(ride);
+      }
+      if (mounted) {
+        _showSuccessSnack(
+            context, 'OTP verified! Following live route to destination.');
+      }
     }
   }
 
@@ -134,20 +326,19 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
     final driverState = ref.watch(driverProvider);
     final mapState = ref.watch(mapProvider);
 
-    // Reactively update map route preview (do NOT upload live GPS until trip is active!)
-    ref.listen(driverProvider.select((s) => s.activeRide), (prev, next) {
-      if (next != null) {
-        Future.microtask(() {
-          if (!mounted) return;
-          ref.read(mapProvider.notifier).showActiveRide(next);
-        });
-      }
+    // Update live route whenever ride bookings change (e.g. pickup accepted or OTP verified)
+    ref.listen(driverProvider.select((s) => s.rideBookings), (prev, next) {
+      Future.microtask(() {
+        if (!mounted) return;
+        _ensureLiveTrackerStarted();
+        _refreshNavigationToTarget(fitBounds: true);
+      });
     });
 
     // Only share GPS location while trip is ACTIVE (isOnRide == true)
     ref.listen(driverProvider.select((s) => s.isOnRide), (prev, next) {
       final ride = ref.read(driverProvider).activeRide;
-      if (next && ride != null) {
+      if (next && ride != null && prev != true) {
         Future.microtask(() {
           if (mounted) _startActiveSafetyAndLocation(ride);
         });
@@ -172,60 +363,112 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
     }
 
     return Scaffold(
-      backgroundColor: const Color(0xFF121212), // Dark grey, but not black
-      body: Stack(
-        children: [
-          // Map
-          Positioned.fill(
-            child: MapWidget(
+      backgroundColor: AppTheme.background,
+      body: SizedBox.expand(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // Full-screen Map (camera padded between top nav card & bottom sheet so route sits centered)
+            MapWidget(
               markers: mapState.markers,
               polylines: mapState.polylines,
               circles: mapState.circles,
-              initialPosition: driverState.activeRide?.origin ??
-                  mapState.currentLocation ??
-                  const LatLng(28.6139, 77.2090),
+              userLocation: mapState.currentLocation,
+              padding: const EdgeInsets.fromLTRB(12, 130, 12, 320),
+              initialPosition: mapState.currentLocation ??
+                  driverState.activeRide?.origin ??
+                  const LatLng(26.9124, 75.7873),
               onMapCreated: (ctrl) {
                 ref.read(mapProvider.notifier).setMapController(ctrl);
+                _refreshNavigationToTarget(fitBounds: true);
               },
             ),
-          ),
 
-          // Top bar — always visible
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Row(
-                children: [
-                  _topChip(
-                    icon: Icons.radio_button_checked,
-                    label: 'LIVE',
-                    color: AppTheme.errorRed,
+            // Top bar + Live Target Navigation Card
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: SafeArea(
+                bottom: false,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          _topChip(
+                            icon: Icons.radio_button_checked,
+                            label: 'LIVE',
+                            color: AppTheme.errorRed,
+                          ),
+                          const Spacer(),
+                          _topChip(
+                            icon: Icons.directions_car_rounded,
+                            label: driverState.activeRide?.vehicleInfo.isNotEmpty == true
+                                ? driverState.activeRide!.vehicleInfo
+                                : 'Your Vehicle',
+                            color: AppTheme.accentGreen,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      if (_resolveCurrentTarget(driverState) != null)
+                        _buildLiveNavigationCard(
+                          _resolveCurrentTarget(driverState)!,
+                        ),
+                    ],
                   ),
-                  const Spacer(),
-                  _topChip(
-                    icon: Icons.directions_car_rounded,
-                    label: driverState.activeRide?.vehicleInfo ??
-                        'Your Vehicle',
-                    color: AppTheme.accentGreen,
-                  ),
-                ],
+                ),
               ),
             ),
-          ),
 
-          // Bottom Panel — always visible
-          Positioned(
-            bottom: 0,
-            left: 0,
-            right: 0,
-            child: _buildBottomPanel(context, driverState),
-          ),
-
-          // OTP verification overlay
-          if (_showOtpSheet)
-            _buildOtpOverlay(context),
-        ],
+            // Bottom Panel — anchored at bottom
+            Positioned(
+              bottom: 0,
+              left: 0,
+              right: 0,
+              child: _buildBottomPanel(context, driverState),
+            ),
+          ],
+        ),
       ),
+    );
+  }
+
+  Widget _buildLiveNavigationCard(
+    ({
+      LatLng target,
+      String title,
+      String address,
+      bool isPickupLeg,
+      Booking? activeBooking,
+    }) info,
+  ) {
+    final mapState = ref.watch(mapProvider);
+    final driverState = ref.read(driverProvider);
+    final currentPos = mapState.currentLocation ??
+        driverState.activeRide?.origin ??
+        widget.initialRide?.origin ??
+        info.target;
+    final nextStep = RouteOption.resolveNextStep(
+      currentPos: currentPos,
+      steps: _navRouteSteps,
+      target: info.target,
+      targetLabel: info.title,
+    );
+
+    return InAppNavCard(
+      isPickupLeg: info.isPickupLeg,
+      phaseLabel: info.isPickupLeg ? 'NAV TO PICKUP' : 'FOLLOWING PATH',
+      distanceMeters: _liveDistanceMeters,
+      targetTitle: info.title,
+      targetAddress: info.address,
+      nextStep: nextStep,
+      isFollowingNav: _inAppNavMode,
+      onToggleNavMode: _toggleInAppNavMode,
+      onRecenter: () => _refreshNavigationToTarget(fitBounds: !_inAppNavMode),
     );
   }
 
@@ -237,9 +480,10 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: Colors.black.withOpacity(0.85),
+        color: Colors.white,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withOpacity(0.1)),
+        boxShadow: AppTheme.cardShadow,
+        border: Border.all(color: AppTheme.divider),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -248,10 +492,10 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
           const SizedBox(width: 6),
           Text(
             label,
-            style: TextStyle(
-                color: Colors.white,
+            style: const TextStyle(
+                color: AppTheme.textPrimary,
                 fontSize: 12,
-                fontWeight: FontWeight.w600),
+                fontWeight: FontWeight.w700),
           ),
         ],
       ),
@@ -260,162 +504,399 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
 
   Widget _buildBottomPanel(BuildContext context, DriverState state) {
     final pending = state.rideBookings.where((b) => b.isPending).toList();
-    final accepted = state.rideBookings.where((b) => b.isAccepted || b.isActive).toList();
+    final accepted =
+        state.rideBookings.where((b) => b.isAccepted || b.isActive).toList();
+    final awaitingOtp = accepted.where((b) => !b.otpVerified).toList();
+    final onTripVerified = accepted.where((b) => b.otpVerified || b.isActive).toList();
+    final bool tripStarted = onTripVerified.isNotEmpty || state.isOnRide;
+
+    final String headerTitle;
+    if (tripStarted) {
+      headerTitle = 'On Trip • Following Route';
+    } else if (awaitingOtp.isNotEmpty) {
+      headerTitle = 'Pickup • Verify Passenger OTP';
+    } else if (pending.isNotEmpty) {
+      headerTitle = 'New Rider Request';
+    } else {
+      headerTitle = 'Ride Live • Searching Riders';
+    }
 
     return Container(
       constraints: BoxConstraints(
-        maxHeight: MediaQuery.of(context).size.height * 0.62,
+        maxHeight: MediaQuery.of(context).size.height * 0.45,
       ),
-      decoration: const BoxDecoration(
-        color: Color(0xFF111111),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        boxShadow: AppTheme.bottomSheetShadow,
       ),
-      padding: const EdgeInsets.all(16),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-          // Drag handle
-          Center(
-            child: Container(
-              width: 40,
-              height: 4,
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.15),
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-          ),
-          const SizedBox(height: 20),
-
-          // Header
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                state.isOnRide ? 'Ride in Progress' : 'Ride Published',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 18,
-                  fontWeight: FontWeight.w800,
+              Container(
+                width: 40,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: AppTheme.divider,
+                  borderRadius: BorderRadius.circular(2),
                 ),
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                decoration: BoxDecoration(
-                  color: AppTheme.accentGreen.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(Icons.person_rounded, color: AppTheme.accentGreen, size: 14),
-                    const SizedBox(width: 4),
-                    Text(
-                      '${accepted.length}/${state.availableSeats}',
+              const SizedBox(height: 10),
+
+              // Header
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      headerTitle,
                       style: const TextStyle(
-                        color: AppTheme.accentGreen,
-                        fontSize: 13,
+                        color: AppTheme.textPrimary,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFE6F7ED),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.person_rounded,
+                            color: Color(0xFF0E6B2F), size: 14),
+                        const SizedBox(width: 4),
+                        Text(
+                          '${accepted.length}/${state.availableSeats}',
+                          style: const TextStyle(
+                            color: Color(0xFF0E6B2F),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+
+              // Scrollable middle details
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // Incoming pending requests
+                      if (pending.isNotEmpty) ...[
+                        const Text(
+                          'New Requests',
+                          style: TextStyle(
+                              color: AppTheme.textSecondary,
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          height: 170,
+                          child: _buildRequestsList(context, state),
+                        ),
+                        const SizedBox(height: 10),
+                      ],
+
+                      // Accepted / On-board passenger cards
+                      if (accepted.isNotEmpty) ...[
+                        ...accepted.map((b) => _buildOlaDriverPassengerCard(b, state)),
+                      ] else if (pending.isEmpty) ...[
+                        Center(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            child: Column(
+                              children: [
+                                const _SearchingIndicator(),
+                                const SizedBox(height: 10),
+                                const Text(
+                                  'Matching passengers within 1.5 km corridor...',
+                                  style: TextStyle(
+                                      color: AppTheme.textSecondary,
+                                      fontSize: 13),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+
+                      if (tripStarted) ...[
+                        const SizedBox(height: 6),
+                        SafetyPanel(
+                          darkMode: false,
+                          onStopSharing: () => _mapNotifier?.stopLocationUpload(),
+                          onReachedSafely: () => _finishTripWithRating(state),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: 10),
+
+              // Pinned Bottom CTAs (always visible, never clipped)
+              if (awaitingOtp.isNotEmpty) ...[
+                SizedBox(
+                  width: double.infinity,
+                  height: 50,
+                  child: ElevatedButton.icon(
+                    onPressed: () => _openOtpModal(awaitingOtp.first),
+                    icon: const Icon(Icons.lock_open_rounded, size: 19),
+                    label: Text(
+                      'Arrived • Enter ${awaitingOtp.first.passengerName?.split(' ').first ?? 'Rider'}\'s OTP',
+                      style: const TextStyle(
+                          fontSize: 15, fontWeight: FontWeight.w800),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppTheme.accentGreen,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14)),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+              ],
+
+              if (tripStarted)
+                SizedBox(
+                  width: double.infinity,
+                  height: 50,
+                  child: ElevatedButton.icon(
+                    onPressed: () => _finishTripWithRating(state),
+                    icon: const Icon(Icons.check_circle_rounded, size: 19),
+                    label: const Text(
+                      'Complete Ride & Reach Destination',
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppTheme.primary,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14)),
+                    ),
+                  ),
+                )
+              else
+                SizedBox(
+                  width: double.infinity,
+                  height: 44,
+                  child: OutlinedButton.icon(
+                    onPressed: () => _confirmEndRide(context),
+                    icon: const Icon(Icons.stop_circle_outlined,
+                        color: AppTheme.errorRed, size: 18),
+                    label: const Text('End Ride',
+                        style: TextStyle(
+                            color: AppTheme.errorRed,
+                            fontWeight: FontWeight.w700)),
+                    style: OutlinedButton.styleFrom(
+                      side: const BorderSide(color: AppTheme.errorRed),
+                      shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14)),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOlaDriverPassengerCard(Booking booking, DriverState state) {
+    final name = (booking.passengerName?.trim().isNotEmpty == true)
+        ? booking.passengerName!.trim()
+        : 'Passenger';
+    final initial = name.substring(0, 1).toUpperCase();
+    final canCall = booking.passengerPhone != null &&
+        booking.passengerPhone!.trim().isNotEmpty &&
+        !booking.passengerPhone!.contains('•');
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppTheme.background,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: booking.otpVerified
+              ? AppTheme.accentGreen
+              : AppTheme.divider,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              CircleAvatar(
+                radius: 20,
+                backgroundColor: AppTheme.primary,
+                child: Text(
+                  initial,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w800,
+                    fontSize: 16,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: AppTheme.textPrimary,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        if (booking.passengerRating != null) ...[
+                          const Icon(Icons.star_rounded,
+                              color: Colors.amber, size: 14),
+                          Text(
+                            booking.passengerRating!.toStringAsFixed(1),
+                            style: const TextStyle(
+                                color: AppTheme.textSecondary,
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      booking.otpVerified
+                          ? 'OTP Verified • In Ride'
+                          : 'Waiting for 4-digit OTP at pickup',
+                      style: TextStyle(
+                        color: booking.otpVerified
+                            ? const Color(0xFF0E6B2F)
+                            : AppTheme.warning,
+                        fontSize: 11,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
                   ],
                 ),
               ),
+              if (canCall)
+                IconButton(
+                  tooltip: 'Call Passenger',
+                  onPressed: () => _callPassenger(booking.passengerPhone!),
+                  style: IconButton.styleFrom(
+                    backgroundColor: const Color(0xFFE6F7ED),
+                  ),
+                  icon: const Icon(Icons.call_rounded,
+                      color: Color(0xFF0E6B2F), size: 18),
+                ),
+              if (state.pricePerSeat > 0) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: AppTheme.divider),
+                  ),
+                  child: Text(
+                    '₹${state.pricePerSeat.toStringAsFixed(0)}',
+                    style: const TextStyle(
+                      color: AppTheme.textPrimary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+              ],
             ],
           ),
-          const SizedBox(height: 16),
-
-          // Requests / Passengers list
-          if (pending.isNotEmpty) ...[
-            const Text(
-              'New Requests',
-              style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 180, // Fix height for list
-              child: _buildRequestsList(context, state),
-            ),
-          ] else if (accepted.isNotEmpty) ...[
-            const Text(
-              'Passengers on board',
-              style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 180, // Fix height for list
-              child: _buildPassengersList(context, state),
-            ),
-          ] else ...[
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24.0),
-                child: Column(
-                  children: [
-                    _SearchingIndicator(),
-                    const SizedBox(height: 16),
-                    Text(
-                      'Searching for people near your route...',
-                      style: TextStyle(color: Colors.white.withOpacity(0.4), fontSize: 13),
-                    ),
-                  ],
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              const Icon(Icons.my_location_rounded,
+                  size: 13, color: Color(0xFF2563EB)),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  booking.pickupAddress,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: AppTheme.textSecondary, fontSize: 12),
                 ),
               ),
-            ),
-          ],
-
-          const SizedBox(height: 16),
-
-          if (state.isOnRide) ...[
-            SafetyPanel(
-              darkMode: true,
-              onStopSharing: () => _mapNotifier?.stopLocationUpload(),
-              onReachedSafely: () => _finishTripWithRating(state),
-            ),
-            const SizedBox(height: 12),
-          ] else ...[
-            SizedBox(
-              width: double.infinity,
-              height: 50,
-              child: ElevatedButton.icon(
-                onPressed: () {
-                  ref.read(driverProvider.notifier).startRide();
-                  if (state.activeRide != null) {
-                    _startActiveSafetyAndLocation(state.activeRide!);
-                  }
-                },
-                icon: const Icon(Icons.play_arrow_rounded, size: 20),
-                label: const Text('Start Active Trip & Safety Sharing',
-                    style: TextStyle(fontWeight: FontWeight.w800)),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.accentGreen,
-                  foregroundColor: Colors.black,
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14)),
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-          ],
-
-          // End Ride button
-          SizedBox(
-            width: double.infinity,
-            height: 50,
-            child: OutlinedButton.icon(
-              onPressed: () => _confirmEndRide(context),
-              icon: const Icon(Icons.stop_circle_outlined, color: AppTheme.errorRed, size: 20),
-              label: const Text('End Ride', style: TextStyle(color: AppTheme.errorRed, fontWeight: FontWeight.w700)),
-              style: OutlinedButton.styleFrom(
-                side: const BorderSide(color: AppTheme.errorRed),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-              ),
-            ),
+            ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              const Icon(Icons.flag_rounded,
+                  size: 13, color: AppTheme.accentGreen),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  booking.dropoffAddress,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: AppTheme.textPrimary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          if (!booking.otpVerified) ...[
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: () =>
+                    ref.read(driverProvider.notifier).rejectBooking(booking.id),
+                style: TextButton.styleFrom(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.close,
+                    size: 14, color: AppTheme.errorRed),
+                label: const Text('Cancel Pickup',
+                    style: TextStyle(
+                        color: AppTheme.errorRed,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600)),
+              ),
+            ),
           ],
-        ),
+        ],
       ),
     );
   }
@@ -443,7 +924,7 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
             Text(
               state.passengersOnRoute.isNotEmpty
                   ? 'They will see your ride in their search results'
-                  : 'Matching passengers within 400m corridor',
+                  : 'Matching passengers within 1.5 km corridor',
               style: TextStyle(
                 color: Colors.white.withOpacity(0.3),
                 fontSize: 12,
@@ -467,243 +948,7 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
     );
   }
 
-  Widget _buildPassengersList(BuildContext context, DriverState state) {
-    final accepted = state.rideBookings
-        .where((b) => b.isAccepted || b.isActive)
-        .toList();
-    if (accepted.isEmpty) {
-      return Center(
-        child: Text(
-          'No passengers yet',
-          style: TextStyle(
-            color: Colors.white.withOpacity(0.3),
-            fontSize: 13,
-          ),
-        ),
-      );
-    }
-    return ListView.separated(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      itemCount: accepted.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 8),
-      itemBuilder: (_, i) {
-        final booking = accepted[i];
-        return Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: const Color(0xFF1E1E1E),
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: AppTheme.accentGreen.withOpacity(0.15),
-                  shape: BoxShape.circle,
-                ),
-                child: Center(
-                  child: Text(
-                    (booking.passengerName ?? 'P')
-                        .substring(0, 1)
-                        .toUpperCase(),
-                    style: const TextStyle(
-                      color: AppTheme.accentGreen,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      booking.passengerName ?? 'Passenger',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text(
-                      booking.pickupAddress,
-                      style: TextStyle(
-                        color: Colors.white.withOpacity(0.4),
-                        fontSize: 11,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              ),
-              // OTP verify button
-              if (!booking.otpVerified)
-                GestureDetector(
-                  onTap: () => setState(() {
-                    _showOtpSheet = true;
-                    _otpBookingId = booking.id;
-                  }),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: AppTheme.accentGreen,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Text(
-                      'Verify OTP',
-                      style: TextStyle(
-                        color: Colors.black,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                )
-              else
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                      horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: AppTheme.successGreen.withOpacity(0.15),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.check_circle_rounded,
-                          color: AppTheme.successGreen, size: 12),
-                      SizedBox(width: 4),
-                      Text('Verified',
-                          style: TextStyle(
-                              color: AppTheme.successGreen,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600)),
-                    ],
-                  ),
-                ),
-            ],
-          ),
-        );
-      },
-    );
-  }
 
-  Widget _buildOtpOverlay(BuildContext context) {
-    return GestureDetector(
-      onTap: () => setState(() => _showOtpSheet = false),
-      child: Container(
-        color: Colors.black.withOpacity(0.7),
-        child: Center(
-          child: GestureDetector(
-            onTap: () {}, // Prevent closing when tapping the card
-            child: Container(
-              margin: const EdgeInsets.symmetric(horizontal: 24),
-              padding: const EdgeInsets.all(24),
-              decoration: BoxDecoration(
-                color: const Color(0xFF1A1A1A),
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(
-                    color: Colors.white.withOpacity(0.08)),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 56,
-                    height: 56,
-                    decoration: BoxDecoration(
-                      color: AppTheme.accentGreen.withOpacity(0.15),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(Icons.lock_open_rounded,
-                        color: AppTheme.accentGreen, size: 28),
-                  ),
-                  const SizedBox(height: 16),
-                  const Text(
-                    'Enter Passenger OTP',
-                    style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Ask passenger for their 4-digit code',
-                    style: TextStyle(
-                      color: Colors.white.withOpacity(0.4),
-                      fontSize: 13,
-                    ),
-                  ),
-                  const SizedBox(height: 24),
-                  PinCodeTextField(
-                    appContext: context,
-                    length: 4,
-                    obscureText: false,
-                    animationType: AnimationType.fade,
-                    keyboardType: TextInputType.number,
-                    textStyle: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 22,
-                      fontWeight: FontWeight.w700,
-                    ),
-                    pinTheme: PinTheme(
-                      shape: PinCodeFieldShape.box,
-                      borderRadius: BorderRadius.circular(12),
-                      fieldHeight: 56,
-                      fieldWidth: 56,
-                      activeFillColor: const Color(0xFF2A2A2A),
-                      inactiveFillColor: const Color(0xFF1E1E1E),
-                      selectedFillColor: const Color(0xFF2A2A2A),
-                      activeColor: AppTheme.accentGreen,
-                      inactiveColor: Colors.white.withOpacity(0.1),
-                      selectedColor: AppTheme.accentGreen,
-                    ),
-                    enableActiveFill: true,
-                    onCompleted: (v) => setState(() => _otpInput = v),
-                    onChanged: (v) => setState(() => _otpInput = v),
-                  ),
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 50,
-                    child: ElevatedButton(
-                      onPressed: _otpInput.length != 4 || _verifyingOtp
-                          ? null
-                          : () => _verifyOtp(context),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppTheme.accentGreen,
-                        foregroundColor: Colors.black,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      child: _verifyingOtp
-                          ? const SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(
-                                  color: Colors.black, strokeWidth: 2),
-                            )
-                          : const Text('Verify & Start Ride',
-                              style: TextStyle(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w700)),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 
   void _confirmEndRide(BuildContext context) {
     showDialog(
@@ -883,8 +1128,8 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
             ),
             const SizedBox(height: 12),
             Text(
-              widget.initialRide != null 
-                  ? 'Ride ID: ${widget.initialRide!.id.substring(0, 8)}...' 
+              widget.initialRide != null
+                  ? 'Ride ID: ${widget.initialRide!.id.substring(0, widget.initialRide!.id.length.clamp(0, 8))}...'
                   : 'Syncing with SathChalo...',
               style: TextStyle(
                 color: Colors.white.withOpacity(0.5),
@@ -897,6 +1142,236 @@ class _ActiveRideScreenState extends ConsumerState<ActiveRideScreen>
               style: TextStyle(
                 color: Colors.white.withOpacity(0.3),
                 fontSize: 12,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _OtpVerificationSheet extends StatefulWidget {
+  final String passengerName;
+  final Future<Map<String, dynamic>> Function(String code) onVerify;
+
+  const _OtpVerificationSheet({
+    required this.passengerName,
+    required this.onVerify,
+  });
+
+  @override
+  State<_OtpVerificationSheet> createState() => _OtpVerificationSheetState();
+}
+
+class _OtpVerificationSheetState extends State<_OtpVerificationSheet> {
+  final TextEditingController _otpCtrl = TextEditingController();
+  bool _verifying = false;
+  String? _inlineError;
+
+  @override
+  void dispose() {
+    _otpCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final code = _otpCtrl.text.trim();
+    if (code.length != 4 || _verifying) return;
+    setState(() {
+      _verifying = true;
+      _inlineError = null;
+    });
+    try {
+      final res = await widget.onVerify(code);
+      if (!mounted) return;
+      if (res['success'] == true) {
+        FocusManager.instance.primaryFocus?.unfocus();
+        Navigator.pop(context, true);
+      } else {
+        _otpCtrl.clear();
+        setState(() {
+          _verifying = false;
+          _inlineError = res['message']?.toString() ??
+              'Wrong OTP. Ask passenger and try again.';
+        });
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _verifying = false;
+        _inlineError = 'Could not verify OTP. Check internet.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    return Container(
+      padding: EdgeInsets.fromLTRB(24, 18, 24, bottomInset + 24),
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: AppTheme.divider,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            const SizedBox(height: 18),
+            Container(
+              width: 54,
+              height: 54,
+              decoration: const BoxDecoration(
+                color: Color(0xFFE6F7ED),
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(Icons.pin_rounded,
+                  color: Color(0xFF0E6B2F), size: 28),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              'Enter ${widget.passengerName}\'s OTP',
+              textAlign: TextAlign.center,
+              style: const TextStyle(
+                color: AppTheme.textPrimary,
+                fontSize: 18,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Ask for the 4-digit boarding code on their SathChalo screen',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: AppTheme.textSecondary,
+                fontSize: 12,
+              ),
+            ),
+            const SizedBox(height: 20),
+            TextField(
+              controller: _otpCtrl,
+              autofocus: true,
+              keyboardType: TextInputType.number,
+              maxLength: 4,
+              textAlign: TextAlign.center,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              style: const TextStyle(
+                color: AppTheme.textPrimary,
+                fontSize: 32,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 16,
+              ),
+              decoration: InputDecoration(
+                counterText: '',
+                hintText: '• • • •',
+                hintStyle: TextStyle(
+                  color: AppTheme.textHint.withValues(alpha: 0.7),
+                  letterSpacing: 10,
+                ),
+                filled: true,
+                fillColor: AppTheme.background,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: _inlineError != null
+                        ? AppTheme.errorRed
+                        : AppTheme.divider,
+                  ),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: _inlineError != null
+                        ? AppTheme.errorRed
+                        : AppTheme.divider,
+                  ),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(
+                    color: _inlineError != null
+                        ? AppTheme.errorRed
+                        : AppTheme.accentGreen,
+                    width: 2,
+                  ),
+                ),
+              ),
+              onChanged: (_) {
+                if (_inlineError != null) {
+                  setState(() => _inlineError = null);
+                } else {
+                  setState(() {});
+                }
+              },
+            ),
+            if (_inlineError != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: AppTheme.errorRed.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(10),
+                  border:
+                      Border.all(color: AppTheme.errorRed.withValues(alpha: 0.5)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.error_outline,
+                        color: AppTheme.errorRed, size: 18),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _inlineError!,
+                        style: const TextStyle(
+                          color: AppTheme.errorRed,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            const SizedBox(height: 18),
+            SizedBox(
+              width: double.infinity,
+              height: 52,
+              child: ElevatedButton(
+                onPressed: (_otpCtrl.text.trim().length != 4 || _verifying)
+                    ? null
+                    : _submit,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.accentGreen,
+                  foregroundColor: Colors.white,
+                  disabledBackgroundColor:
+                      AppTheme.accentGreen.withValues(alpha: 0.35),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                ),
+                child: _verifying
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                            color: Colors.white, strokeWidth: 2.5),
+                      )
+                    : const Text(
+                        'Verify OTP & Start Ride',
+                        style: TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w800),
+                      ),
               ),
             ),
           ],
